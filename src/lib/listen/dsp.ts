@@ -131,30 +131,72 @@ export const NOTE_BINS = NOTE_HIGH_MIDI - NOTE_LOW_MIDI + 1;
  *
  * ~47 filters over a few thousand samples, once per detected strum — cheap.
  */
-export function noteEnergies(samples: Float32Array, sampleRate: number, out: Float32Array): Float32Array {
+export function noteEnergies(
+  samples: Float32Array, sampleRate: number, out: Float32Array, cents = 0,
+): Float32Array {
   out.fill(0);
+  if (samples.length < 256) return out;
+  const windowed = hannCopy(samples);
+  const shift = Math.pow(2, cents / 1200);
+  for (let midi = NOTE_LOW_MIDI; midi <= NOTE_HIGH_MIDI; midi++) {
+    const f = midiToFreq(midi) * shift;
+    if (f > sampleRate * 0.45) break;
+    out[midi - NOTE_LOW_MIDI] = Math.sqrt(goertzelPower(windowed, f, sampleRate)) / windowed.length;
+  }
+  return out;
+}
+
+function hannCopy(samples: Float32Array): Float32Array {
   const n = samples.length;
-  if (n < 256) return out;
   const windowed = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     windowed[i] = samples[i] * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1)));
   }
-  for (let midi = NOTE_LOW_MIDI; midi <= NOTE_HIGH_MIDI; midi++) {
-    const f = midiToFreq(midi);
-    if (f > sampleRate * 0.45) break;
-    const w = (2 * Math.PI * f) / sampleRate;
-    const coeff = 2 * Math.cos(w);
-    let s1 = 0;
-    let s2 = 0;
-    for (let i = 0; i < n; i++) {
-      const s0 = windowed[i] + coeff * s1 - s2;
-      s2 = s1;
-      s1 = s0;
-    }
-    const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
-    out[midi - NOTE_LOW_MIDI] = Math.sqrt(Math.max(0, power)) / n;
+  return windowed;
+}
+
+function goertzelPower(windowed: Float32Array, hz: number, sampleRate: number): number {
+  const coeff = 2 * Math.cos((2 * Math.PI * hz) / sampleRate);
+  let s1 = 0;
+  let s2 = 0;
+  for (let i = 0; i < windowed.length; i++) {
+    const s0 = windowed[i] + coeff * s1 - s2;
+    s2 = s1;
+    s1 = s0;
   }
-  return out;
+  return Math.max(0, s1 * s1 + s2 * s2 - coeff * s1 * s2);
+}
+
+/**
+ * Notes the tuning search listens to: C4 and up. Below that a semitone is
+ * narrower than the analysis window's mainlobe, so the power a note filter
+ * collects barely changes as the grid slides — those notes would only dilute
+ * the peak the search is looking for.
+ */
+const TUNING_LOW_MIDI = 60;
+
+/**
+ * How much power the semitone grid collects when the whole grid is shifted
+ * by each candidate offset. A guitar in tune with itself but not with A440
+ * puts every partial the same number of cents off the grid, and the note
+ * filters then split each partial between two neighbours; the grid that
+ * lines up with the guitar collects the most. One value per candidate.
+ */
+export function tuningPowerCurve(
+  samples: Float32Array, sampleRate: number, candidatesCents: readonly number[],
+): number[] {
+  if (samples.length < 256) return candidatesCents.map(() => 0);
+  const windowed = hannCopy(samples);
+  return candidatesCents.map((cents) => {
+    const shift = Math.pow(2, cents / 1200);
+    let power = 0;
+    for (let midi = TUNING_LOW_MIDI; midi <= NOTE_HIGH_MIDI; midi++) {
+      const f = midiToFreq(midi) * shift;
+      if (f > sampleRate * 0.45) break;
+      power += goertzelPower(windowed, f, sampleRate);
+    }
+    return power;
+  });
 }
 
 /** Fold per-note energies onto pitch classes, for display and diagnostics. */

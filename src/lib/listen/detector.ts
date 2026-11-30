@@ -19,10 +19,12 @@
 import { FFT, hannWindow } from "./fft";
 import {
   bandEnergy, chroma, cosineSimilarity, dbfs, foldToChroma, median, MAX_HZ, MIN_HZ,
-  normalise, NOTE_BINS, NOTE_HIGH_MIDI, NOTE_LOW_MIDI, noteEnergies,
+  normalise, NOTE_BINS, NOTE_HIGH_MIDI, NOTE_LOW_MIDI, noteEnergies, tuningPowerCurve,
   rms, spectralCentroid, spectralFlux,
 } from "./dsp";
-import { CHORDS, chordBassPitchClass, chordMidiNotes, type Chord } from "../music/chords";
+import {
+  CHORDS, chordById, chordIsSubset, chordMidiNotes, chordVoicings, isPowerChord, type Chord,
+} from "../music/chords";
 import { midiToFreq, pitchClassOf } from "../music/theory";
 
 const FFT_SIZE = 1024;
@@ -45,27 +47,86 @@ const LAG = 5;
  * chords — and progressions are what people actually play.
  */
 const FINGERPRINT_LAG = 30;
-/** Attack frames excluded from the chord chroma — pick scrape, not pitch. */
-const FINGERPRINT_SKIP = 8;
+/** Attack frames excluded from the chord window, in hops from the flux peak. */
+const FINGERPRINT_SKIP = 4;
+/*
+ * FINGERPRINT_SKIP was 8 hops (46 ms) until 2026-11-30, to step over the
+ * pick scrape of the synthetic strums. Real strums are loudest and clearest
+ * right after the attack and decay fast: on GuitarSet every step earlier
+ * helped — 8 hops 64.1%, 6 66.8%, 4 68.0%, 2 68.8%, 0 69.3% of true
+ * fingerings ranked first on the tuning players; held out, 69.0% at 8, 71.6%
+ * at 4, 73.7% at 2 (scripts/guitarset-tune.ts, VARIANT=skipN). Four rather
+ * than two: GuitarSet's players strum cleanly, the app's beginners rake
+ * slowly, and on the synthetic slow strum a wrong chord was caught 54% of
+ * the time at 8, 45% at 4 and 39% at 2 — within noise, but the wrong way.
+ * A LONGER window (FINGERPRINT_LAG 45) changed nothing and a shorter one
+ * (22) lost three points, so the verdict's timing stays where it was.
+ */
+/**
+ * EXPERIMENT hooks (scripts/guitarset-tune.ts, VARIANT=lag45 / skip4): the
+ * harness sets globalThis.__CHORD_VARIANT to try another chord window on the
+ * identical recordings. The app never sets it.
+ */
+const variantName = () => (globalThis as { __CHORD_VARIANT?: string }).__CHORD_VARIANT ?? "";
+const fpLag = () => { const m = /lag(\d+)/.exec(variantName()); return m ? Number(m[1]) : FINGERPRINT_LAG; };
+const fpSkip = () => { const m = /skip(\d+)/.exec(variantName()); return m ? Number(m[1]) : FINGERPRINT_SKIP; };
 /**
  * Samples kept for the chord chroma: the fingerprint window, plus enough
  * audio BEFORE the attack to measure what was already ringing there.
  */
-const CHORD_RING = 16384;
+const CHORD_RING = 24576;
 /** Hops of pre-attack audio measured for the ring-over subtraction. */
 const PRE_RING_HOPS = 20;
-/**
- * How much of the pre-attack spectrum to subtract from the chord window.
- *
- * In a progression the previous chord is still ringing under the new strum —
- * at a 600 ms change it still carries about half the new strum's amplitude —
- * and it drags the match toward blends of the two chords: accuracy fell from
- * 96% on isolated strums to 75% in sequence, with every confidence under the
- * gate (scripts/timing-eval.ts). Subtracting the spectrum measured just
- * before the attack removes exactly that. Raw energies, common scale — see
- * noteEnergies in dsp.ts.
+/** How much of the pre-attack spectrum to subtract from the chord window. None — see below. */
+const RING_SUBTRACT = 0;
+/*
+ * RING_SUBTRACT was 0.8 until 2026-11-30: the note amplitudes measured just
+ * before the attack were subtracted from those after it, to remove a previous
+ * chord still ringing. That rested on synthetic strums where the old chord
+ * simply carries on underneath the new one. On a real guitar the strings are
+ * struck again and the new notes REPLACE the old, so the subtraction mostly
+ * removed the chord from itself. On GuitarSet (scripts/guitarset-tune.ts,
+ * real comping, true notes known) turning it off took "the true fingering
+ * outscores every library chord and every one-finger-wrong version of
+ * itself" from 51.5% to 64.1% on the four tuning players and from 60.3% to
+ * 69.0% on the two held out, and cut confident wrong answers from 7.5% to
+ * 3.6% and 2.6%. It won at chord changes too (61% v 57%, held out 73% v 67%),
+ * the one place subtraction was supposed to help. Partial values (0.3, 0.5)
+ * and "subtract only notes that did not get louder" all sat in between.
+ * The pre-attack measurement is still taken (Onset.notePre) so the question
+ * can be re-asked of new recordings.
  */
-const RING_SUBTRACT = 0.8;
+/**
+ * Whole-guitar tuning offsets the matcher searches, cents. Every note filter
+ * sits on the A440 grid, and a guitar that is in tune with itself but flat
+ * overall — the usual state of one that has not been tuned this week — puts
+ * every string off it together. Measured before tracking: 25 cents flat cost
+ * 12 points of accuracy, 35 cents cost 24 and let wrong chords through the
+ * confidence gate (scripts/chord-match-eval.ts, hard set). Past ±45 the
+ * guitar is nearer the next semitone and nothing can tell which was meant.
+ */
+const TUNING_SEARCH_CENTS = [-40, -30, -20, -10, 0, 10, 20, 30, 40];
+/**
+ * The session's offset is the MEDIAN of this many per-strum estimates, not
+ * their mean. One strum can read wildly wrong — near-coincident partials of
+ * two strings cancel inside a 130 ms window and the power curve peaks half a
+ * semitone away (a synthetic Em 25 cents sharp read as −40 and matched Fm
+ * through the gate). A mean drags that outlier along for six strums; a
+ * median ignores it from the third strum on.
+ */
+const TUNING_MEMORY_STRUMS = 5;
+/**
+ * Offsets smaller than this are read as zero. A guitar tuned with the tuner
+ * sits within a few cents of the grid, and chasing a 5-cent estimate there
+ * only adds jitter to a reading that was already right.
+ */
+const TUNING_DEADBAND_CENTS = 8;
+/**
+ * A strum only moves the estimate if the best grid collects this much more
+ * power than the worst. A muted chuck, or a strum with no resolved partials,
+ * gives a flat curve whose maximum is noise.
+ */
+const TUNING_MIN_CONTRAST = 0.1;
 /**
  * The fraction of a candidate's flux that must come from above HF_SPLIT_HZ.
  *
@@ -99,6 +160,9 @@ const HF_SPLIT_HZ = 2400;
 const BODY_SKIP = 6;
 /** Frames of body measured after that — out to ~120 ms past the attack. */
 const BODY_FRAMES = 14;
+/** Where the "late" sustain window starts: ~116 ms past the attack, when
+ *  every drum in the backing kit has finished and strings have not. */
+const SUSTAIN_FROM = 20;
 /** Walking back from the flux peak: frames still above this fraction of the
  *  peak belong to the rise, and the earliest of them is the attack. In the
  *  log-flux domain the ring's own flux sits closer under an attack peak than
@@ -107,6 +171,10 @@ const BODY_FRAMES = 14;
 const ONSET_START_FRACTION = 0.5;
 /** Frames of flux history the adaptive threshold looks at (~0.5 s). */
 const HISTORY = 86;
+/** How long after a calibration probe click its return is looked for. */
+const PROBE_WINDOW_S = 0.25;
+/** A probe's flux peak must stand this far above the room to count. */
+const PROBE_MIN_RISE = 4;
 /** A guitarist cannot physically strum twice inside this. */
 export const MIN_GAP_S = 0.055;
 /**
@@ -128,6 +196,44 @@ export const STRUM_MERGE_S = 0.11;
  * strums (scripts/timing-eval.ts).
  */
 export const MIN_STRUM_SPREAD_S = 0.07;
+/**
+ * The longest a single strum may take from first string to last. A strum is
+ * not always a snap: a beginner's rake can spread six strings over 200–300 ms,
+ * and each late string is its own flux peak. The merge therefore CHAINS —
+ * each absorbed string extends the window from itself, by the tempo-aware
+ * gap — up to this total, and never past what the pattern leaves room for
+ * (see RAKE_GUARD_S). Measured before chaining: a 200 ms rake scored one
+ * extra per strum, a 300 ms rake two (scripts/timing-eval.ts, slow-rake
+ * scenarios).
+ */
+export const RAKE_MAX_S = 0.35;
+/**
+ * How much of the pattern's shortest strum gap a rake may never eat: twice
+ * the scorer's CLOSE band (scoring.ts), because two adjacent slots played
+ * one late and the next early — each still a "close" hit the scorer must
+ * grade — land that much nearer each other than the pattern says. A bound
+ * at 60% of the gap merged exactly that pair at 90 bpm eighths (+60 / −85 ms,
+ * 188 ms apart) into one strum.
+ */
+const RAKE_GUARD_S = 0.2;
+/**
+ * The chord window stays open past a rake's last absorbed string for one
+ * merge gap plus the detection lag: a straggler at hop h is only SEEN at
+ * h + LAG, and a window that closed first turned the string at +157 ms of a
+ * 200 ms rake into a fresh strum — one phantom extra per strum.
+ */
+const RAKE_TAIL_LAG_HOPS = LAG;
+/**
+ * How far past a rake's last absorbed string the fingerprinted audio runs.
+ * Shorter than the merge window itself: the window stays open to catch
+ * stragglers, but a lone strum's chord read is tuned to FINGERPRINT_LAG
+ * hops — averaging 75 ms more decay over-subtracted the previous chord's
+ * ring-over (scripts/timing-eval.ts, 600 ms changes: 10/12 fell to 8/12).
+ */
+const RAKE_TAIL_HOPS = 12;
+/** Hard cap on the chord window, in hops — must fit CHORD_RING with the
+ *  pre-attack slice: 60 + PRE_RING_HOPS + skip < 96. */
+const WINDOW_MAX_HOPS = 60;
 /**
  * Stroke direction: a down-strum STARTS on the bass strings, an up-strum on
  * the treble — so the cue is the bass share of the FLUX (the newly-arriving
@@ -159,6 +265,15 @@ const STROKE_BASS_THRESHOLD = 0.12;
  * never at risk.
  */
 const LOW_SPLIT_HZ = 700;
+/**
+ * Floor of the band the drum test reads. The backing kick is a sine that
+ * sweeps 140→48 Hz, so everything it adds sits under this; the hat lives above
+ * 6.5 kHz; the snare is noise band-passed around 1.8 kHz plus a 190 Hz tone.
+ * A strum's fundamentals and first harmonics (E2's 82 Hz aside) fill
+ * 200–700 Hz, so a rise in that band after an attack is a guitar and not the
+ * app's own drums.
+ */
+const MID_SPLIT_HZ = 200;
 const LOW_ATTACK_RATIO = 0.08;
 
 export interface RoomProfile {
@@ -169,6 +284,13 @@ export interface RoomProfile {
   /** "silent" means the mic is delivering nothing at all — see endCalibration. */
   quality: "silent" | "quiet" | "usable" | "noisy";
   message: string;
+  /**
+   * The round trip, measured: how long after the app scheduled a click the
+   * mic heard it — speaker out, across the room, mic in, driver, worklet. Null
+   * when the clicks never came back (headphones, or a click too quiet to
+   * register), in which case the device's own latency estimate stands.
+   */
+  loopbackMs: number | null;
 }
 
 export interface Onset {
@@ -183,6 +305,30 @@ export interface Onset {
   /** Best-matching chord id, and how confident that match is (0..1). */
   chordGuess: string | null;
   chordConfidence: number;
+  /** Where the matcher currently believes the guitar sits relative to A440,
+   *  cents (negative = flat). The note grid was shifted by this much. */
+  tuningCents: number;
+  /**
+   * Whether the last three strums agreed on that offset (within 10 cents).
+   * Until they do, a single strum's estimate can be half a semitone out, and
+   * a chord read on the wrong grid is a confident WRONG chord — so the
+   * scorer does not accuse on an unsettled reading (scoring.ts).
+   */
+  tuningSettled: boolean;
+  /** The normalised per-note profile the chords were matched against, one
+   *  value per semitone from NOTE_LOW_MIDI. Diagnostics: lets a harness with
+   *  ground-truth notes score the front end itself (scripts/guitarset-eval.ts). */
+  noteProfile: Float32Array;
+  /** The raw measurements behind it: note amplitudes after the attack, and
+   *  just before it (null when there was not enough audio before). Kept so
+   *  the matching rule can be re-run offline on real recordings without
+   *  re-running the detector (scripts/guitarset-tune.ts). */
+  notePost: Float32Array;
+  notePre: Float32Array | null;
+  /** Every chord's score, best first. The scorer pools these across strums
+   *  of one wanted chord; the head of the list also shows WHAT a weak margin
+   *  was split with (scripts/wav-eval.ts on real recordings). */
+  chordRanking: { id: string; score: number }[];
   /** Raw match score and its margin over the runner-up. Diagnostics — they
    *  exist so scripts/chord-match-eval.ts can calibrate chordConfidence. */
   matchScore: number;
@@ -207,6 +353,20 @@ export interface Onset {
    * the total, overlapping the clicks' own 0.01-0.08 (scripts/timing-eval.ts).
    */
   bodyRise: number;
+  /**
+   * How much of the attack's mid-band (200–700 Hz) energy is still there late
+   * in the window (~116–174 ms) compared with early (~35–80 ms).
+   *
+   * The measure a coincident drum hit cannot fake. Every voice in the backing
+   * kit is gone within ~100 ms — the kick's envelope, the snare's noise, the
+   * hat — so a drum reads well under 1 here, while struck strings ring for
+   * seconds and read ≈1 whether or not a drum landed with them. A ratio
+   * against the level BEFORE the attack (like bodyRise) fails for drums:
+   * over a quiet gap the "before" is the noise floor and any residue at all
+   * blows the ratio up (measured: a lone kick 0.86, a real strum 1.03 —
+   * inseparable). Sustain is scale-free and needs no baseline.
+   */
+  sustain: number;
   /** Pitch class of the lowest note heard, or null if it could not be tracked. */
   bassPitchClass: number | null;
   /** "down" | "up" and how confident, from how the brightness evolves. */
@@ -230,6 +390,9 @@ interface Frame {
    * click, highpassed at 600 Hz, never touches it at all.
    */
   lowEnergy: number;
+  /** Total magnitude between MID_SPLIT_HZ and LOW_SPLIT_HZ — the strings'
+   *  fundamentals and first harmonics, above where a kick drum lives. */
+  midEnergy: number;
   centroid: number;
   chroma: Float32Array;
 }
@@ -256,9 +419,9 @@ const NOTE_HARMONICS: { step: number; weight: number }[] = [
 ];
 
 /** A chord's expected per-note energy profile over the measured range. */
-function noteTemplate(chord: Chord): Float32Array {
+function noteTemplate(chord: Chord, frets: number[]): Float32Array {
   const t = new Float32Array(NOTE_BINS);
-  chordMidiNotes(chord).forEach((midi, i) => {
+  chordMidiNotes(chord, frets).forEach((midi, i) => {
     const voiceWeight = i === 0 ? 1.6 : 1;
     for (const h of NOTE_HARMONICS) {
       const m = midi + h.step;
@@ -269,11 +432,14 @@ function noteTemplate(chord: Chord): Float32Array {
   return normalise(t);
 }
 
-const TEMPLATES: { chord: Chord; template: Float32Array; bass: number }[] = CHORDS.map((chord) => ({
-  chord,
-  template: noteTemplate(chord),
-  bass: chordBassPitchClass(chord),
-}));
+/** One template per accepted voicing; a chord scores as its best voicing. */
+const TEMPLATES: { chord: Chord; template: Float32Array; bass: number }[] = CHORDS.flatMap((chord) =>
+  chordVoicings(chord).map((frets) => ({
+    chord,
+    template: noteTemplate(chord, frets),
+    bass: pitchClassOf(chordMidiNotes(chord, frets)[0]),
+  })),
+);
 
 /** Samples held for bass tracking. Zero-padded to BASS_FFT before transform. */
 const BASS_WINDOW = 2048;
@@ -301,7 +467,67 @@ const BASS_FUNDAMENTAL_WEIGHT = 1.5;
  * tie on tidy strums at 50/52; 0.65 keeps that and adds two lazy-strum
  * chords. The old chroma-space sweep (59→72%) no longer applies.
  */
-const UNSUPPORTED_PENALTY = 0.65;
+const UNSUPPORTED_PENALTY = 1.05;
+/*
+ * UNSUPPORTED_PENALTY was 0.65 until 2026-11-30, when the profile's
+ * compression changed (compressProfile) and the two were re-fitted together
+ * on real guitar. Higher values tick more and accuse more; 1.05 is where
+ * confident wrong answers on the tuning players came back to 3%.
+ */
+
+/** Half-width, in semitones, of the neighbourhood each note is levelled against. */
+const WHITEN_HALF = 12;
+/** Steepness of the log compression: log(1 + γ·x) on amplitudes scaled to a peak of 1. */
+const LOG_GAMMA = 50;
+
+/**
+ * Turn raw note amplitudes into the profile the templates are matched to.
+ *
+ * Two steps, both standard for harmony features and both fitted here on
+ * real strums rather than assumed:
+ *
+ *  1. Level each note against its neighbourhood (an octave either side), so
+ *     the broad shape of the spectrum — a microphone with no bass, a bright
+ *     or dull guitar — stops deciding which notes count. This is the idea
+ *     behind timbre-invariant chroma (Müller & Ewert, 2010).
+ *  2. Compress with log(1 + γ·x) rather than a square root (Müller's
+ *     logarithmic compression): a quiet third then counts for more against a
+ *     loud root and fifth, and the loudest notes stop dominating the cosine.
+ *
+ * Measured on GuitarSet with the fast loop (scripts/guitarset-tune.ts),
+ * square root → this, with the penalty re-fitted: the true fingering ranked
+ * first 68.0% → 72.1% on the four tuning players and 71.6% → 78.0% on the
+ * two held out; ticks 30.5% → 48.0% and 39.0% → 57.1%; confident wrong
+ * answers 3.7% → 3.3% and 3.0% → 2.1%. The neighbouring settings (γ 20–70,
+ * half-width 12 or 24, penalty 0.9–1.05) all score within a point of each
+ * other, so nothing here is balanced on a knife edge.
+ */
+/*
+ * Tried and rejected (2026-11-30): measuring three bins per semitone and
+ * matching against templates that model each partial at its exact frequency
+ * and its true spread through the window — the "explain the peaks, and
+ * punish what you predict that is not there" scoring of Duan, Pardo & Zhang
+ * (2010) on a spectrum fine enough to place a peak. Best setting found:
+ * 69.8% first on the tuning players and 71.6% held out, against 72.1% and
+ * 78.0% for one bin per semitone. Three times the measurement for less.
+ */
+function compressProfile(energies: Float32Array): void {
+  let total = 0;
+  for (let i = 0; i < NOTE_BINS; i++) total += energies[i];
+  // A floor, so a note is never divided by a neighbourhood of silence.
+  const floor = (0.05 * total) / NOTE_BINS;
+  const levelled = new Float32Array(NOTE_BINS);
+  let peak = 0;
+  for (let i = 0; i < NOTE_BINS; i++) {
+    const lo = Math.max(0, i - WHITEN_HALF);
+    const hi = Math.min(NOTE_BINS - 1, i + WHITEN_HALF);
+    let sum = 0;
+    for (let j = lo; j <= hi; j++) sum += energies[j];
+    levelled[i] = energies[i] / (sum / (hi - lo + 1) + floor || 1);
+    if (levelled[i] > peak) peak = levelled[i];
+  }
+  for (let i = 0; i < NOTE_BINS; i++) energies[i] = Math.log1p((LOG_GAMMA * levelled[i]) / (peak || 1));
+}
 
 /**
  * How much agreeing with the detected bass note is worth.
@@ -329,7 +555,7 @@ const bassMag = new Float32Array(BASS_FFT / 2);
  * filtering first did not help, because five of six strings sit below any
  * cutoff that still passes a bass note.
  */
-function detectBassPitchClass(samples: Float32Array, sampleRate: number): number | null {
+function detectBassPitchClass(samples: Float32Array, sampleRate: number, cents = 0): number | null {
   bassScratch.fill(0);
   for (let i = 0; i < BASS_WINDOW; i++) bassScratch[i] = samples[i] * bassWindow[i];
   bassFft.magnitudes(bassScratch, bassMag);
@@ -345,7 +571,7 @@ function detectBassPitchClass(samples: Float32Array, sampleRate: number): number
   let best: number | null = null;
   let bestScore = 0;
   for (let midi = BASS_LOW_MIDI; midi <= BASS_HIGH_MIDI; midi++) {
-    const f0 = midiToFreq(midi);
+    const f0 = midiToFreq(midi) * Math.pow(2, cents / 1200);
     const score =
       BASS_FUNDAMENTAL_WEIGHT * magAt(f0) +
       0.6 * magAt(2 * f0) +
@@ -371,6 +597,71 @@ function matchScore(
   const base = cosineSimilarity(observed, template) - UNSUPPORTED_PENALTY * unsupported;
   if (heardBass === null) return base;
   return base + (heardBass === templateBass ? BASS_BONUS : 0);
+}
+
+/**
+ * A template for an arbitrary set of sounding notes, built exactly as the
+ * library chords' templates are. For harnesses that know the true notes of a
+ * recording (scripts/guitarset-eval.ts) and want to ask the matcher's own
+ * question of them: does the right fingering outscore the near misses?
+ */
+export function templateForNotes(midis: readonly number[]): Float32Array {
+  const t = new Float32Array(NOTE_BINS);
+  [...midis].sort((a, b) => a - b).forEach((midi, i) => {
+    const voiceWeight = i === 0 ? 1.6 : 1;
+    for (const h of NOTE_HARMONICS) {
+      const m = midi + h.step;
+      if (m < NOTE_LOW_MIDI || m > NOTE_HIGH_MIDI) continue;
+      t[m - NOTE_LOW_MIDI] += voiceWeight * h.weight;
+    }
+  });
+  return normalise(t);
+}
+
+/** The matcher's score for a note profile against a template, bass bonus aside. */
+export function profileScore(observed: Float32Array, template: Float32Array): number {
+  return matchScore(observed, template, -1, null);
+}
+
+/**
+ * From per-chord scores (best first) to a guess and how far to trust it.
+ * Exported because the scorer pools scores across strums of one wanted chord
+ * and has to decide from the pooled numbers by the same rule (scoring.ts).
+ */
+export function decideChord(ranking: readonly { id: string; score: number }[]): {
+  best: { id: string; score: number } | null; margin: number; confidence: number;
+} {
+  const best = ranking[0] ?? null;
+  const bestChord = best ? chordById(best.id) : undefined;
+  // A chord's own power chord is not a competitor: on a real guitar the
+  // third rings under the root and fifth, so the full chord and its
+  // root-fifth subset always score close together. Counting that as doubt
+  // left a cleanly recorded D at margin 0.07 (D 0.33 vs D5 0.26) when its
+  // nearest REAL rival, Dsus2, sat at 0.09.
+  const rival = ranking.find((r, i) => {
+    if (i === 0) return false;
+    const chord = chordById(r.id);
+    if (!chord || !bestChord) return true;
+    if (isPowerChord(chord) && chordIsSubset(chord, bestChord)) return false;
+    // Nor is the same chord over a different bass note (C and C/G, G and
+    // G/B): the scorer already accepts either for the other, so the gap
+    // between them says nothing about whether the player is right. Your
+    // recorded C sat at confidence 0.10 against C/G with Cmaj7 far behind.
+    if (chordIsSubset(chord, bestChord) && chordIsSubset(bestChord, chord)) return false;
+    return true;
+  });
+  const runnerUp = rival?.score ?? 0;
+  // Confidence is the *margin* over the next-best chord, and nothing else.
+  // Chords share notes, so an absolute score means very little on its own —
+  // measured on the synthetic set, wrong guesses actually had *higher*
+  // median raw scores than right ones (0.61 vs 0.49), while margins
+  // separated cleanly: right p10≈0.10/p50≈0.28 against wrong p50≈0.03–0.08
+  // (scripts/chord-match-eval.ts). The old score term was dropped for that
+  // reason. Calibrated so the scorer's gate ignores the murky bottom
+  // quartile of correct guesses rather than ever accusing from a weak one.
+  const margin = best ? Math.max(0, best.score - runnerUp) : 0;
+  const confidence = best ? Math.max(0, Math.min(1, (margin - 0.06) / 0.18)) : 0;
+  return { best, margin, confidence };
 }
 
 export class OnsetDetector {
@@ -405,6 +696,10 @@ export class OnsetDetector {
   private hfFluxHistory: number[] = [];
   private lowFluxHistory: number[] = [];
   private lastOnsetTime = -1;
+  /** Running estimate of how far the guitar sits from A440, cents. Survives
+   *  reset(): recalibrating the room does not retune the guitar. */
+  private tuningCents = 0;
+  private tuningHistory: number[] = [];
   /** Frames appended since reset — the stable index `frames` shifts under. */
   private frameCount = 0;
   /** A confirmed attack waiting out FINGERPRINT_LAG before being described.
@@ -412,7 +707,37 @@ export class OnsetDetector {
   private pendingOnset: {
     abs: number; onsetAbs: number; time: number; frame: Frame; threshold: number;
     lowRatio: number;
+    /** The last string absorbed into this strum — where the chain extends from. */
+    lastAbs: number; lastTime: number;
   } | null = null;
+
+  /** The longest one strum may take, first string to last, at this pattern. */
+  private rakeMaxS(): number {
+    return Math.min(RAKE_MAX_S, Math.max(STRUM_MERGE_S, this.minStrumGapS - RAKE_GUARD_S));
+  }
+
+  /**
+   * How far the next string of a rake may trail the last one absorbed. Twice
+   * the strum spread, so one string the flux detector misses (its peak lost
+   * under the ringing of the strings before it) doesn't break the chain —
+   * the 5th string of a 300 ms rake escaped as an extra on 3 strums in 8 that
+   * way. Widened only where the rake bound leaves room for a strum PLUS a
+   * skipped string; at eighths and faster it stays one spread, or a real
+   * strum 127 ms after the previous strum's last string was chained into it.
+   */
+  private chainGapS(): number {
+    const spread = this.maxStrumSpreadS;
+    return Math.min(2 * spread, Math.max(spread, this.rakeMaxS() - spread));
+  }
+
+  /** Where the pending strum's chord window should end, in absolute hops. */
+  private windowEnd(p: NonNullable<typeof this.pendingOnset>): number {
+    const tail = Math.ceil((this.chainGapS() * this.sampleRate) / HOP) + RAKE_TAIL_LAG_HOPS;
+    return Math.min(
+      p.abs + WINDOW_MAX_HOPS,
+      Math.max(p.abs + fpLag(), p.lastAbs + tail),
+    );
+  }
 
   /**
    * How far apart two attacks must be to count as two strums rather than one
@@ -422,12 +747,18 @@ export class OnsetDetector {
    * sixteenths at 140 bpm (scripts/timing-eval.ts).
    */
   public maxStrumSpreadS = STRUM_MERGE_S;
+  /**
+   * Shortest gap between two real strums in the current pattern, seconds.
+   * The engine sets it; it bounds how long a rake may be merged (RAKE_MAX_S).
+   */
+  public minStrumGapS = 0.375;
 
   private loBin: number;
   private hiBin: number;
   private hfBin: number;
   private bassBin: number;
   private lowBin: number;
+  private midBin: number;
   private room: RoomProfile | null = null;
   private calibrating = false;
   private calibrationFrames: Frame[] = [];
@@ -441,6 +772,7 @@ export class OnsetDetector {
     this.hfBin = Math.max(1, Math.floor((HF_SPLIT_HZ * FFT_SIZE) / sampleRate));
     this.bassBin = Math.max(this.loBin + 1, Math.ceil((BASS_SPLIT_HZ * FFT_SIZE) / sampleRate));
     this.lowBin = Math.max(this.loBin + 1, Math.ceil((LOW_SPLIT_HZ * FFT_SIZE) / sampleRate));
+    this.midBin = Math.max(this.loBin + 1, Math.ceil((MID_SPLIT_HZ * FFT_SIZE) / sampleRate));
   }
 
   get roomProfile(): RoomProfile | null {
@@ -465,12 +797,42 @@ export class OnsetDetector {
    * a fan or an open window is worth turning off, and being told so beats
    * silently unreliable scoring.
    */
-  endCalibration(): RoomProfile {
+  /**
+   * `probeTimes` are the audio times of clicks the app played on purpose
+   * during the measurement, so the room statistics can step around them and
+   * the round-trip latency can be read off them — see RoomProfile.loopbackMs.
+   */
+  endCalibration(probeTimes: readonly number[] = []): RoomProfile {
     this.calibrating = false;
-    const frames = this.calibrationFrames;
+    const all = this.calibrationFrames;
+    const nearProbe = (t: number) => probeTimes.some((p) => t >= p - 0.02 && t <= p + PROBE_WINDOW_S);
+    const frames = all.filter((f) => !nearProbe(f.time));
     const noiseDb = frames.length ? dbfs(median(frames.map((f) => f.rms))) : -90;
     const fluxFloor = frames.length ? median(frames.map((f) => f.flux)) : 0;
     const peakDb = frames.length ? dbfs(Math.max(...frames.map((f) => f.rms))) : -90;
+
+    // The loopback: for each probe, the frame in its window where the flux
+    // rise begins (the same walk-back the onset detector uses), provided the
+    // window's peak clearly stands above the room. Median across probes.
+    const lags: number[] = [];
+    for (const p of probeTimes) {
+      const win = all.filter((f) => f.time >= p && f.time <= p + PROBE_WINDOW_S);
+      if (win.length < 3) continue;
+      let peak = win[0];
+      for (const f of win) if (f.flux > peak.flux) peak = f;
+      if (peak.flux < Math.max(fluxFloor * PROBE_MIN_RISE, 1e-4)) continue;
+      let onset = peak;
+      for (let k = win.indexOf(peak) - 1; k >= 0; k--) {
+        if (win[k].flux >= peak.flux * ONSET_START_FRACTION) onset = win[k];
+        else break;
+      }
+      lags.push(onset.time - p);
+    }
+    // Frame times are quantised to the hop, and the walk-back lands on the
+    // first frame of the rise, so the read runs half a hop early on average:
+    // measured 14/33/61 ms for true 18/37/64 (scripts/timing-eval.ts).
+    const halfHop = HOP / this.sampleRate / 2;
+    const loopbackMs = lags.length >= 2 ? Math.round((median(lags) + halfHop) * 1000) : null;
 
     let quality: RoomProfile["quality"];
     let message: string;
@@ -497,8 +859,13 @@ export class OnsetDetector {
     if (peakDb > -12) {
       message += " Something loud spiked during calibration, so try that again if the scoring looks wrong.";
     }
+    if (probeTimes.length) {
+      message += loopbackMs !== null
+        ? ` Latency measured at ${loopbackMs} ms and taken into account.`
+        : " The clicks didn't reach the mic (headphones?), so the device's latency estimate is in use.";
+    }
 
-    this.room = { noiseDb, fluxFloor, quality, message };
+    this.room = { noiseDb, fluxFloor, quality, message, loopbackMs };
     this.calibrationFrames = [];
     return this.room;
   }
@@ -587,6 +954,7 @@ export class OnsetDetector {
       bassFlux,
       lowFlux,
       lowEnergy: bandEnergy(this.mag, this.loBin, this.lowBin),
+      midEnergy: bandEnergy(this.mag, this.midBin, this.lowBin),
       centroid: spectralCentroid(this.mag, this.sampleRate, FFT_SIZE, this.loBin, this.hiBin),
       chroma: chroma(this.mag, this.sampleRate, FFT_SIZE, new Float32Array(12)),
     };
@@ -611,7 +979,7 @@ export class OnsetDetector {
     this.detect();
 
     // A pending attack whose window has filled is finally described.
-    if (this.pendingOnset && this.frameCount - this.pendingOnset.abs >= FINGERPRINT_LAG) {
+    if (this.pendingOnset && this.frameCount >= this.windowEnd(this.pendingOnset)) {
       this.finishPending(null);
     }
   }
@@ -630,7 +998,10 @@ export class OnsetDetector {
     if (!p) return;
     this.pendingOnset = null;
     const base = this.frameCount - this.frames.length;
-    const endAbs = Math.min(p.abs + FINGERPRINT_LAG, capAbs ?? Infinity);
+    const endAbs = Math.min(
+      this.windowEnd(p), capAbs ?? Infinity,
+      Math.max(p.abs + fpLag(), p.lastAbs + RAKE_TAIL_HOPS),
+    );
     // The frame window starts at the backtracked attack, not the flux peak:
     // the stroke-direction slope reads the first ~30 ms, and anchored at the
     // peak it was reading the middle of the strum instead of its start.
@@ -644,7 +1015,7 @@ export class OnsetDetector {
     // before the attack, i.e. whatever was still ringing there.
     const hopsPast = this.frameCount - endAbs;
     const segEnd = CHORD_RING - hopsPast * HOP;
-    const segLen = Math.max(2, endAbs - p.abs - FINGERPRINT_SKIP) * HOP;
+    const segLen = Math.max(2, endAbs - p.abs - fpSkip()) * HOP;
     const postSeg = this.chordRing.subarray(Math.max(0, segEnd - segLen), Math.max(0, segEnd));
 
     // Anchored to the backtracked attack START, not the flux peak: the peak
@@ -747,10 +1118,17 @@ export class OnsetDetector {
     const lowRatio = lowExcess / (lf || 1);
     if (lowRatio < LOW_ATTACK_RATIO) return;
 
-    // The same strum's later strings: keep the window open, emit nothing.
-    if (this.pendingOnset && time - this.pendingOnset.time < this.maxStrumSpreadS) {
-      this.lastOnsetTime = time;
-      return;
+    // The same strum's later strings: keep the window open, emit nothing. The
+    // gap is measured from the LAST string absorbed, so a slow rake chains
+    // through; the whole rake is bounded by RAKE_MAX_S and by the pattern.
+    if (this.pendingOnset) {
+      const p = this.pendingOnset;
+      if (time - p.lastTime < this.chainGapS() && time - p.time < this.rakeMaxS()) {
+        p.lastTime = time;
+        p.lastAbs = this.absIndexOf(idx);
+        this.lastOnsetTime = time;
+        return;
+      }
     }
 
     this.lastOnsetTime = time;
@@ -760,8 +1138,54 @@ export class OnsetDetector {
     this.finishPending(abs);
     this.pendingOnset = {
       abs, onsetAbs: this.absIndexOf(onsetIdx), time, frame: f, threshold,
-      lowRatio,
+      lowRatio, lastAbs: abs, lastTime: time,
     };
+  }
+
+  private tuningSettled(): boolean {
+    const last = this.tuningHistory.slice(-3);
+    return last.length === 3 && Math.max(...last) - Math.min(...last) <= 10;
+  }
+
+  /**
+   * Update the tuning estimate from this strum and return the offset to read
+   * the notes at. Once the last few strums agree the search narrows to the
+   * estimate's neighbourhood, and widens again only if the best candidate
+   * lands on the edge of it.
+   */
+  private trackTuning(seg: Float32Array): number {
+    if (seg.length < 2048) return this.tuningCents;
+    const h = this.tuningHistory;
+    const settled = this.tuningSettled();
+    const centre = Math.max(-20, Math.min(20, Math.round(median(h) / 10) * 10));
+    const near = [centre - 20, centre - 10, centre, centre + 10, centre + 20];
+    let cands: readonly number[] = settled ? near : TUNING_SEARCH_CENTS;
+    let curve = tuningPowerCurve(seg, this.sampleRate, cands);
+    let peak = curve.indexOf(Math.max(...curve));
+    if (cands === near && (peak === 0 || peak === near.length - 1)) {
+      cands = TUNING_SEARCH_CENTS;
+      curve = tuningPowerCurve(seg, this.sampleRate, cands);
+      peak = curve.indexOf(Math.max(...curve));
+    }
+    const hi = curve[peak];
+    const lo = Math.min(...curve);
+    if (hi <= 0 || (hi - lo) / hi < TUNING_MIN_CONTRAST) return this.tuningCents;
+
+    // Parabola through the peak and its neighbours: the grid steps are 10
+    // cents and the truth is usually between two of them.
+    let est = cands[peak];
+    if (peak > 0 && peak < curve.length - 1) {
+      const a = curve[peak - 1];
+      const c = curve[peak + 1];
+      const denom = a - 2 * hi + c;
+      if (denom < 0) est += (0.5 * (a - c) / denom) * (cands[peak + 1] - cands[peak]);
+    }
+    h.push(est);
+    if (h.length > TUNING_MEMORY_STRUMS) h.shift();
+    // Two estimates that disagree have no median worth the name: believe the newer.
+    const agreed = h.length === 2 && Math.abs(h[0] - h[1]) > 15 ? h[1] : median(h);
+    this.tuningCents = Math.abs(agreed) < TUNING_DEADBAND_CENTS ? 0 : agreed;
+    return this.tuningCents;
   }
 
   /** Describe the attack: what chord it looks like, and which way the hand went. */
@@ -778,48 +1202,69 @@ export class OnsetDetector {
     // strum actually rises from, which crushed the ratio for on-beat strums.
     const pre = this.frames.slice(Math.max(0, startRel - 4), Math.max(0, startRel - 1));
     const post = window.slice(BODY_SKIP, BODY_SKIP + BODY_FRAMES);
-    const bodyRise =
+    const rise = (pick: (fr: Frame) => number) =>
       pre.length >= 3 && post.length >= 3
-        ? median(post.map((fr) => fr.lowEnergy)) / Math.max(median(pre.map((fr) => fr.lowEnergy)), 1e-9)
+        ? median(post.map(pick)) / Math.max(median(pre.map(pick)), 1e-9)
         // Not enough history to compare against (session start): believe it.
+        : Infinity;
+    const bodyRise = rise((fr) => fr.lowEnergy);
+    // Sustain: late mid-band energy over early. See Onset.sustain. A window
+    // cut short by a following attack has no "late" — believe the attack.
+    const earlyMid = window.slice(BODY_SKIP, BODY_SKIP + 8).map((fr) => fr.midEnergy);
+    const lateMid = window.slice(SUSTAIN_FROM, SUSTAIN_FROM + 10).map((fr) => fr.midEnergy);
+    const sustain =
+      earlyMid.length >= 4 && lateMid.length >= 4
+        ? median(lateMid) / Math.max(median(earlyMid), 1e-9)
         : Infinity;
 
     // The chord, heard note-by-note over the deferred window, minus whatever
     // was already ringing before the attack. The FFT chroma the frames carry
     // cannot do this job — see noteEnergies in dsp.ts.
-    const energies = noteEnergies(postSeg, this.sampleRate, new Float32Array(NOTE_BINS));
+    const cents = this.trackTuning(postSeg);
+    const energies = noteEnergies(postSeg, this.sampleRate, new Float32Array(NOTE_BINS), cents);
+    const notePost = energies.slice();
+    let notePre: Float32Array | null = null;
     if (preSeg.length >= 2048) {
-      const pre = noteEnergies(preSeg, this.sampleRate, new Float32Array(NOTE_BINS));
-      for (let i = 0; i < NOTE_BINS; i++) {
-        energies[i] = Math.max(0, energies[i] - RING_SUBTRACT * pre[i]);
+      const pre = noteEnergies(preSeg, this.sampleRate, new Float32Array(NOTE_BINS), cents);
+      notePre = pre;
+      if (RING_SUBTRACT > 0) {
+        for (let i = 0; i < NOTE_BINS; i++) {
+          energies[i] = Math.max(0, energies[i] - RING_SUBTRACT * pre[i]);
+        }
       }
     }
+    // Compress before matching (compressProfile). History of this step:
+    // first a square root — A real guitar's third rings several dB under
+    // its root and fifth (the root's harmonics reinforce the fifth, nothing
+    // reinforces the third), and on linear amplitudes the loud pair swamped
+    // it: a recorded D read as D5, a recorded G as G5. Under a square root
+    // the weak note still counts — and the synthetic set rose from 94/92/87%
+    // to 100% on all three tiers (scripts/chord-match-eval.ts). A cube root
+    // over-flattens: it loses a synthetic Gmaj7 and the recorded Em's margin.
+    // Tried and rejected (2026-11-30): solving for note activations first
+    // (non-negative least squares over a dictionary of notes seen through
+    // this window, after Mauch & Dixon 2010) and matching those against
+    // fundamentals-only templates. No difference on the synthetic hard set
+    // (87% v 86% ticks over 1,248 trials, paired 57–48), and clearly worse
+    // on real guitar: on GuitarSet's 3,741 strums it ticked 17.8% against
+    // 26.6% and doubled the false crosses (15.2% v 7.5%). The activations
+    // name the right notes more often, but slide between semitone
+    // neighbours — exactly the one-finger-wrong distinction that matters.
+    compressProfile(energies);
     normalise(energies);
     const avg = foldToChroma(energies, new Float32Array(12));
 
-    const heardBass = detectBassPitchClass(this.bassRing, this.sampleRate);
+    const heardBass = detectBassPitchClass(this.bassRing, this.sampleRate, cents);
 
-    let best: { id: string; score: number } | null = null;
-    let runnerUp = -Infinity;
+    const byChord = new Map<Chord, number>();
     for (const { chord, template, bass } of TEMPLATES) {
       const score = matchScore(energies, template, bass, heardBass);
-      if (!best || score > best.score) {
-        runnerUp = best?.score ?? 0;
-        best = { id: chord.id, score };
-      } else if (score > runnerUp) {
-        runnerUp = score;
-      }
+      if (score > (byChord.get(chord) ?? -Infinity)) byChord.set(chord, score);
     }
-    // Confidence is the *margin* over the next-best chord, and nothing else.
-    // Chords share notes, so an absolute score means very little on its own —
-    // measured on the synthetic set, wrong guesses actually had *higher*
-    // median raw scores than right ones (0.61 vs 0.49), while margins
-    // separated cleanly: right p10≈0.10/p50≈0.28 against wrong p50≈0.03–0.08
-    // (scripts/chord-match-eval.ts). The old score term was dropped for that
-    // reason. Calibrated so the scorer's gate ignores the murky bottom
-    // quartile of correct guesses rather than ever accusing from a weak one.
-    const margin = best ? Math.max(0, best.score - runnerUp) : 0;
-    const chordConfidence = best ? Math.max(0, Math.min(1, (margin - 0.06) / 0.18)) : 0;
+    const ranking = [...byChord]
+      .map(([chord, score]) => ({ id: chord.id, score }))
+      .sort((x, y) => y.score - x.score);
+    const { best, margin, confidence: chordConfidence } = decideChord(ranking);
 
     // Stroke direction from where the strum STARTS — see BASS_SPLIT_HZ. This
     // wants the first frames of the attack, not the long chord window.
@@ -852,9 +1297,16 @@ export class OnsetDetector {
       chordGuess: best?.id ?? null,
       chordConfidence,
       matchScore: best?.score ?? 0,
+      chordRanking: ranking,
+      noteProfile: energies,
+      notePost,
+      notePre,
+      tuningCents: cents,
+      tuningSettled: this.tuningSettled(),
       matchMargin: margin,
       lowRatio,
       bodyRise,
+      sustain,
       bassPitchClass: heardBass,
       stroke,
       strokeConfidence,

@@ -23,14 +23,16 @@ change the architecture, change this file in the same commit.
 
 | Route | What it is | Component |
 | --- | --- | --- |
-| `/` | Cover — wordmark, one sentence, one button, legal link | `app/page.tsx` |
-| `/play` | The practice screen. Three modes: Chords, Patterns, Exercises | `components/StrumLab.tsx` |
+| `/` | Cover — wordmark, one sentence, one button, legal + privacy links | `app/page.tsx` |
+| `/play` | The play screen. Four modes: Levels (the game, default), Chords, Patterns, Exercises | `components/StrumLab.tsx` |
 | `/learn` | Chord library + saved patterns as tabs (`?tab=`) | `components/learn/Learn.tsx` |
 | `/songs` | Follow-along song player, fingerpick or strum, live pace | `components/SongPlayer.tsx` |
 | `/tuner` | Tuner (its own time-domain DSP) | `components/Tuner.tsx` |
 | `/legal` | Every licensing position in plain words | `app/legal/page.tsx` |
+| `/privacy` | The GDPR/UK-GDPR privacy notice, same format as /legal, with a data-export button | `app/privacy/page.tsx` |
 | `/soundcheck` | Hidden: measures the master bus. Run after audio changes | `app/soundcheck/page.tsx` |
-| `/auth/callback` | Supabase OAuth landing (only server-rendered route) | `app/auth/callback/route.ts` |
+| `/auth/callback` | Supabase OAuth landing | `app/auth/callback/route.ts` |
+| `/api/account/delete` | POST: right to erasure — deletes the caller's strum_state row and auth user; needs `SUPABASE_SERVICE_ROLE_KEY` (501 without it) | `app/api/account/delete/route.ts` |
 
 Redirects (next.config.ts): `/chords` and `/patterns` → `/learn` tabs;
 `/game` → `/play`.
@@ -58,6 +60,7 @@ and `components/` may import React. Data files are the extension points:
 | a strum style / progression | `lib/music/library.ts` | practice picker (styles × progressions compose) |
 | a pattern preset | `lib/music/pattern.ts` → `PRESET_SOURCE` | patterns tab |
 | a song | `lib/music/songs.ts` → `SONGS` | song player (chords are facts; no lyrics, no note-for-note transcriptions — see /legal) |
+| a game level | `lib/music/levels.ts` → `GAME_LEVELS` | the Levels map. One chord set + one bar of strokes + bpm + loops; keep the ladder ordered by hand difficulty. Pass rules (`PASS_TIMING` 60% on the beat, `PASS_CHORDS` 30% right chord) and stars live beside it |
 | an exercise | `lib/music/exercises.ts` → `EXERCISES` | play screen's Exercises mode. ONE kind only: a listening game (`notes` targets, untimed). `level` is a difficulty TIER (Starter→Advanced), `family` the topic tag (spider, octaves, finger ladder…). Add to its tier; keep the array tier-sorted — Prev/Next walks it in order |
 | a tuning | `lib/music/tuning.ts` → `TUNINGS` | tuner |
 | a sampled instrument | `scripts/build-samples.py <id> <dir>` + one entry in `lib/audio/samples/index.ts` | tone selects. Licence files must travel with the audio |
@@ -68,7 +71,7 @@ and `components/` may import React. Data files are the extension points:
 | To change | Open | Notes |
 | --- | --- | --- |
 | What a slot sounds like | `lib/audio/perform.ts` | One function; fingerpicking/drums land here |
-| When things happen | `lib/audio/transport.ts` | Lookahead scheduler; supports `fromSlot` for mid-song starts |
+| When things happen | `lib/audio/transport.ts` | Lookahead scheduler (0.3 s — a 200 ms main-thread stall booked a slot 63 ms late at 0.12); supports `fromSlot` for mid-song starts. `npx tsx scripts/transport-eval.ts` drives it against a real clock with deliberate stalls and a tempo change: booked times must never drift and no slot may be booked after its time |
 | Synth / audio graph / duck | `lib/audio/engine.ts` | Karplus-Strong; `glide()` for all bus levels; limiter is the last node; `output` tap for diagnostics |
 | Sampled playback / voice stealing | `lib/audio/sampler.ts` | `trim` per instrument in `samples/index.ts`; keep abs peak < 0.9 at the bus |
 | One-shot previews | `lib/audio/preview.ts` | Books everything up front; `previewChord`, `previewPattern`, `previewNotes` (the exercise "Hear it" demo), `stopPreview()` |
@@ -76,8 +79,9 @@ and `components/` may import React. Data files are the extension points:
 ### Listening
 | To change | Open | Notes |
 | --- | --- | --- |
-| Mic setup | `lib/listen/mic.ts` | Worklet source inline; browser "enhancements" forced off |
-| Strum onset + chord guess | `lib/listen/detector.ts` | Thresholds are named constants at the top, each with its measured rationale. Chord identity is fingerprinted ~174 ms AFTER the attack (FINGERPRINT_LAG) via per-note Goertzel energies (`noteEnergies` in dsp.ts) matched in note space — the FFT chroma cannot resolve the low strings and scored 4% on strums. Same-strum string arrivals are merged (STRUM_MERGE_S), and the scorer holds slots open through MATCH_GRACE_S to absorb the deferred arrival. Onsets are peak-picked from LOG-compressed flux (linear flux is deaf to a chord re-struck over its own ring) and gated on high-band flux share (beat wobbles have no attack transient). Re-run BOTH `npx tsx scripts/chord-match-eval.ts` (94%/92%/87% tidy/detuned/lazy isolated, 0% wrong past the gate; 83% mid-progression) and `npx tsx scripts/timing-eval.ts` (verdict-by-verdict timing: ±4 ms stamps, exact onset counts, fast-16ths, up-strums + stroke direction, chucks, calibrated noisy room, latency offset, tempo extremes, soft fingerstyle) after touching any of it — as of 2026-08-27. The HF attack gate's split/ratio balance is a three-way trade between wobble extras, noisy rooms and SOFT FINGER strums (a 3000 Hz split made fingerstyle undetectable, 0/12) — re-check all three scenarios when moving it. A LOW-band gate (LOW_SPLIT_HZ) rejects the app's own metronome, which is highpassed at 600 Hz, plays through the speakers exactly on the beat, and scored as perfect phantom strumming before the gate (6/8 clicks). Backing that up, the engine LOGS every click's audio time (`engine.clickTimes` → `Scorer.clickTimes`) and the scorer drops onsets landing on one that lack `bodyRise` (low-band energy after the attack over just before it — the one measure a coincident click cannot fake; flux ratios fail because the click's treble dilutes them). BOTH click scenarios must stay perfect: metronome-only 0 phantom hits AND metronome+playing 12/12 real strums |
+| Mic setup | `lib/listen/mic.ts` | Worklet source inline; browser "enhancements" forced off. `attachTap` reuses the worklet to read any node sample-accurately (the soundcheck's metronome test) |
+| Latency the scorer subtracts | `hooks/useStrumEngine.ts` `runProbes` + `detector.endCalibration(probes)` | While the room is measured, three clicks go out and their return through the mic is timed (`RoomProfile.loopbackMs`); manual `listen.offsetMs` > measured loopback > `estimateOffsetMs`. Null on headphones (nothing comes back) — by design, never invented. Verified ±1 ms in timing-eval's loopback scenario |
+| Strum onset + chord guess | `lib/listen/detector.ts` | Thresholds are named constants at the top, each with its measured rationale. Chord identity is fingerprinted ~174 ms AFTER the attack (FINGERPRINT_LAG) via per-note Goertzel energies (`noteEnergies` in dsp.ts), SQUARE-ROOT compressed, matched in note space — the FFT chroma cannot resolve the low strings and scored 4% on strums, and linear amplitudes let a real guitar's loud root+fifth swamp its third (a recorded D read as D5, a G as G5). Every chord is templated once per voicing (`Chord.voicings` in chords.ts — G accepts 320033, D the open-A-string shape, C the open-low-E one) and scores as its best voicing; a chord's own power chord is excluded from the confidence margin, and the scorer counts a heard subset of the wanted chord (D5 for D) as right. `npx tsx scripts/wav-eval.ts file.wav …` runs REAL recordings through the same detector and prints each onset's top-3 chords — the only check against real guitars; the four in ~/Downloads (D, Em, G, and a file labelled A that contains a C) are the reference set. Same-strum string arrivals are merged (STRUM_MERGE_S), and the merge CHAINS through slow rakes — each absorbed string extends the window from itself (`chainGapS`), bounded by `rakeMaxS` = the pattern's shortest strum gap minus RAKE_GUARD_S (twice the scorer's CLOSE band, so one late strum followed by one early strum still count as two) and by RAKE_MAX_S; the engine feeds the gap via `detector.minStrumGapS`. The chord window's lifetime must outlast the detection lag (RAKE_TAIL_LAG_HOPS), but the audio fingerprinted ends RAKE_TAIL_HOPS past the last string — a longer lone-strum read over-subtracted ring-over. The scorer holds slots open through MATCH_GRACE_S to absorb the deferred arrival. Onsets are peak-picked from LOG-compressed flux (linear flux is deaf to a chord re-struck over its own ring) and gated on high-band flux share (beat wobbles have no attack transient). The note grid follows the guitar's overall tuning: each strum's offset from A440 is estimated from the power a shifted semitone grid collects (`tuningPowerCurve` in dsp.ts, ±40 cents), the session value is the MEDIAN of the last five estimates with an 8-cent deadband (`trackTuning`), and `Onset.tuningCents` / `tuningSettled` report it — before this a guitar 25 cents flat lost 12 points of accuracy and 35 cents lost 24. The scorer has TWO chord gates (`CHORD_CONFIRM_CONFIDENCE` 0.3 to tick a guess that agrees with the wanted chord, `CHORD_ACCUSE_CONFIDENCE` 0.55 to call one wrong) and never accuses until `tuningSettled`. Verdicts are decided on POOLED scores: `ChordPool` (scoring.ts) averages `Onset.chordRanking` over the last three strums that wanted the same chord, newest weighted 0.5/0.3/0.2, and empties when the wanted chord changes; `decideChord` (detector.ts) is the one rule that turns scores into a guess and confidence, for single strums and pooled ones alike. Re-run BOTH `npx tsx scripts/chord-match-eval.ts` (100%/100%/98% tidy/detuned/lazy isolated, 0% wrong past the gate; then the HARD SET — uneven strings, laptop mic, guitar 15–35 cents off, each chord strummed four times and judged as the scorer judges: ticks 81–98% settled, 60% with everything at once, false crosses 0 in every condition; the hard set also plays the most CONFUSABLE WRONG chord against each wanted one — caught 78%, false ticks about 1 in 400 — and `SEEDS=3` repeats it; one seed is ±10 points per condition, so never read a 3-point gain off one seed; `DEBUG_CHORD=G` traces one chord; `VARIANT=<name>` runs a detector experiment behind `globalThis.__CHORD_VARIANT` on the identical audio and reports a paired sign test). REAL AUDIO: `npx tsx scripts/guitarset-eval.ts "../strumlab-datasets/guitarset"` scores the detector on GuitarSet's 180 microphone comping takes (CC BY 4.0, ~700 MB, kept OUTSIDE the repo; download annotation.zip and audio_mono-mic.zip from Zenodo record 3371780). Numbers as of 2026-11-30: 77.8% of annotated attacks detected, 94.7% of timestamps within ±45 ms (mean −12 ms), 29% of detections with no annotated attack near; on 3,741 strums of 4+ notes the true fingering beats every library chord and every one-finger-wrong version of itself 74.1% of the time, ticks 51.0%, FALSE cross 2.9% (it was 54.4 / 26.6 / 7.5 before the loop below ran). THE FEEDBACK LOOP is `scripts/guitarset-tune.ts`: it extracts every strum's raw note measurements once (cached in the dataset's `cache/`), then scores any setting of the matching rule on all of them in under a second; players 00–03 are for tuning, 04–05 are HELD OUT and only confirm. `MODE=diagnose` (default) breaks failures down and sweeps each setting; `MODE=compare RULES='{"name":{"penalty":0.8}}'` compares rules on both groups; `VARIANT=skip2` / `lag45` re-extracts with a detector-side experiment (hooks `fpLag`/`fpSkip` in detector.ts). A change ships only if it wins on the tuning players, holds on the held-out ones, and does not lose the synthetic sets. Four changes have come out of it: no ring subtraction (RING_SUBTRACT 0); an earlier chord window (FINGERPRINT_SKIP 4); `compressProfile` — each note levelled against the octave either side of it, then log(1 + 50x) instead of a square root, with UNSUPPORTED_PENALTY re-fitted to 1.05 (Müller & Ewert's timbre-invariance and log compression; ticks 33% → 51%); and `decideChord` no longer counting the same chord over another bass note (C vs C/G) as a rival. Tried there and rejected: learned per-register note shapes (59% against 68%), partial ring subtraction, a longer window, and three bins per semitone with forward-model templates (70% / 72% against 72% / 78%). The synthetic hard set now reads ticks 96%, wrong chords caught 90%, 1 false cross in 1,248; the timing-eval scenario where the old chord is left sounding in full under the new one fell to 4/12 and is marked informational, because at REAL chord changes (`SUBSET=change`) the new rule wins. Known weak spots it shows: strums followed by another within 150 ms, voicings with a bass note below A#2, and six-note strums. Those numbers are far below the synthetic ones and are the ones to believe; a matcher change must not lose on this set (NNLS note transcription matched the synthetic set and lost here, 17.8% ticks and 15.2% false crosses and `npx tsx scripts/timing-eval.ts` (verdict-by-verdict timing: ±4 ms stamps, exact onset counts, fast-16ths, up-strums + stroke direction, chucks, calibrated noisy room, latency offset, tempo extremes, soft fingerstyle, click/drum bleed, loopback probe, slow rakes of 25/40/60 ms per string) after touching any of it — as of 2026-09-09. The HF attack gate's split/ratio balance is a three-way trade between wobble extras, noisy rooms and SOFT FINGER strums (a 3000 Hz split made fingerstyle undetectable, 0/12) — re-check all three scenarios when moving it. A LOW-band gate (LOW_SPLIT_HZ) rejects the app's own metronome, which is highpassed at 600 Hz, plays through the speakers exactly on the beat, and scored as perfect phantom strumming before the gate (6/8 clicks). Backing that up, the engine LOGS every click's audio time (`engine.clickTimes` → `Scorer.clickTimes`) and the scorer drops onsets landing on one that lack `bodyRise` (low-band energy after the attack over just before it — the one measure a coincident click cannot fake; flux ratios fail because the click's treble dilutes them). BOTH click scenarios must stay perfect: metronome-only 0 phantom hits AND metronome+playing 12/12 real strums |
 | Timing verdicts | `lib/listen/scoring.ts` | `TIGHT_MS`/`CLOSE_MS`, latency offset, bleed rejection |
 | Pitch (tuner, note game) | `lib/listen/pitch.ts` | NSDF, time-domain; the FFT's 43 Hz bins cannot do this job |
 | Note-game rules | `lib/listen/noteGame.ts` | Pure matcher: 60-cent tolerance, 4 steady frames, 700ms cooldown |
@@ -87,6 +91,7 @@ and `components/` may import React. Data files are the extension points:
 | To change | Open |
 | --- | --- |
 | Play screen shell + mode switch | `components/StrumLab.tsx` |
+| The game (level map, stage, result sheet) | `components/GameMode.tsx` — a level installs its pattern in the reserved `QUICK_ID` slot, turns the mic on before the count-in, ends itself on `engine.cycle` reaching `loops`, banks best-of results in `state.game`. Emoji feedback: `components/TimingBoxes.tsx` (early / on time / late boxes, streak, ✅/❌ chord badge) — shared with free play |
 | Exercises mode (curriculum rail/sheet + games, optional pace click) | `components/ExerciseMode.tsx`, `components/NoteGameBody.tsx`, `hooks/useNoteGame.ts`, `hooks/useExerciseClick.ts` |
 | Lane / live feedback / summary | `components/StrumLane.tsx`, `LiveFeedback.tsx`, `SessionSummary.tsx` |
 | Transport bar | `components/TransportBar.tsx` |
@@ -112,6 +117,24 @@ app is a one-file edit — it has survived two full palette swaps.
 is the reserved slot every picker writes to (never a saved pattern). Supabase
 is optional: without env vars the sign-in UI simply doesn't render.
 
+## Privacy position (the code must keep it true)
+
+No analytics, ads, tracking or third-party scripts; fonts are bundled by
+next/font at build; samples are same-origin; mic audio never leaves the page.
+Local storage holds app state only. The only cookie is Supabase's session,
+and only after sign-in. That is why there is NO cookie-consent banner —
+nothing needs consent (PECR/ePrivacy exempt strictly necessary storage) —
+and the first-visit card (`ui/PrivacyNotice.tsx`, mounted in `app/layout.tsx`,
+flag `strumlab:v1:privacyNoticed`) is a notice with one "Got it" button.
+What IS in place: `/privacy` (Article 13 notice; its `CONTROLLER` constant
+holds the name/contact/date), a disclosure dialog BEFORE the Google OAuth
+hop (`SettingsPanel` → `ui/Dialog.tsx`), "Delete account" in the same panel
+(`useAccount.deleteAccount` → `/api/account/delete`), and "Download my data"
+on /privacy (`components/privacy/DownloadMyData.tsx`). Adding any new data
+flow — analytics, a new provider, a new stored field — means updating
+/privacy in the same commit, and if it needs consent, gating it on a real
+consent, not the notice card.
+
 ## Invariants
 
 Break these and things fail in ways that are hard to trace back.
@@ -135,8 +158,13 @@ Break these and things fail in ways that are hard to trace back.
 7. **One voice per string** (sampler + synth voice stealing) — samples ring
    ~5s, and without stealing a bar of eighths stacks ~48 notes into mush.
 8. **Sampled tones fall back to the synth, never to silence.**
-9. **The click never gets ducked with the guitar** — it sits outside
-   `guitarGain` so mic-mode muting can't take the metronome down.
+9. **The click and the drums never get ducked with the guitar** — both sit
+   outside `guitarGain`, because they are the beat. The mic is defended from
+   them by knowledge, not silence: the engine logs every click and drum time
+   (`clickTimes`/`drumTimes` → the Scorer), and an onset landing on one must
+   prove it is a strum — `bodyRise` for the click, `sustain` AND `bodyRise`
+   for a drum (see scoring.ts). Both must stay at 0 phantoms / 12-of-12 in
+   `scripts/timing-eval.ts`'s four bleed scenarios.
 10. **Status never replaces content.** A prominent slot holds one kind of
     thing; when a signal drops, dim the last value and put liveness in a side
     pill. (The tuner and the count-in both violated this once.)
@@ -162,8 +190,14 @@ Break these and things fail in ways that are hard to trace back.
 ## Verifying changes
 
 - `npx tsc --noEmit && npx eslint . && npm run build` — all three, always.
+- The theme is the third skin (night sky, 2026-09-09): sky tokens still live
+  under the `--chrome-*` names, `ChromeText` is now cartoon lettering (cream
+  face, dark stroked outline behind), `MotifField` draws stars/clouds/moon,
+  `btn-lit` is the acid-green go button. Components still name no colours.
 - Audio changes: open `/soundcheck`, press run, expect a full PASS board
-  (loudness parity, no clipping, mute paths, click gaps ≈300ms).
+  (loudness parity, no clipping, mute paths, click gaps ≈300ms, and H: a
+  real Transport under deliberate main-thread stalls, its clicks read off
+  the master bus to the sample via `attachTap` — max |heard−booked| < 3 ms).
 - Detector/DSP changes: these modules are pure — test with synthetic input
   (`npx tsx <script>`) before trusting any in-browser impression. Two
   standing harnesses: `scripts/chord-match-eval.ts` renders every chord as a
