@@ -384,7 +384,7 @@ function scenarioRingover() {
     }
     rows.push(`  ${id.padEnd(3)} → ${o ? `${o.chordGuess} (conf ${o.chordConfidence.toFixed(2)})` : "NO ONSET"}${ok ? "" : "  WRONG"}`);
   });
-  console.log(`\n== chords: 600ms changes, previous chord ringing over ==`);
+  console.log(`\n== chords: 600ms changes, old chord left sounding IN FULL under the new (not what a re-struck guitar does; informational since 2026-11-30) ==`);
   console.log(rows.join("\n"));
   console.log(
     `right ${right}/${seq.length} (${pct(right, seq.length)}); ` +

@@ -18,7 +18,7 @@
 
 import { chordById, chordIsSubset } from "../music/chords";
 import { chordAtSlot, isAudible, slotSeconds, type Pattern } from "../music/pattern";
-import type { Onset } from "./detector";
+import { decideChord, type Onset } from "./detector";
 
 export type Grade = "tight" | "close" | "loose" | "missed" | "extra";
 
@@ -136,10 +136,80 @@ export function estimateOffsetMs(ctx: AudioContext | null): number {
   return Math.round(base + out);
 }
 
+/**
+ * The two chord gates. Saying "wrong chord" needs far more evidence than
+ * saying "right chord", because the two verdicts start from different odds:
+ * the player is TRYING to play the wanted chord, so a guess that agrees with
+ * it is corroborated by the pattern before the audio says anything, while a
+ * guess that disagrees contradicts it and has only the audio to stand on.
+ *
+ * Accuse at 0.55: on the synthetic sets no clean-strum misidentification
+ * clears it (scripts/chord-match-eval.ts). Confirm at 0.3: on the hard set
+ * (uneven strings through a laptop mic) that turns 10–15 more points of
+ * correctly played chords from silence into a tick, and the recorded E minor
+ * (confidence 0.32, scripts/wav-eval.ts) gets its tick too. The cost is a
+ * near-miss fingering — Cmaj7 for C — occasionally being passed, which for a
+ * practice game is the right way round to be wrong.
+ *
+ * An accusation also waits for the tuning estimate to settle (Onset.
+ * tuningSettled): the first strums of a session can be read on the wrong
+ * grid, and a chord read a third of a semitone off is a confident wrong one.
+ */
+export const CHORD_ACCUSE_CONFIDENCE = 0.55;
+export const CHORD_CONFIRM_CONFIDENCE = 0.3;
+
 function heardWithin(heard: string | null, wanted: string): boolean {
   const h = heard ? chordById(heard) : undefined;
   const w = chordById(wanted);
   return !!h && !!w && chordIsSubset(h, w);
+}
+
+/**
+ * How much each of the last strums counts, newest first. The newest has half
+ * the say, so one wrong strum in a run of right ones is not ticked on the
+ * strength of its neighbours — it just goes unjudged.
+ */
+const POOL_WEIGHTS = [0.5, 0.3, 0.2];
+
+/**
+ * Evidence pooled across consecutive strums that wanted the same chord.
+ *
+ * One strum is a 130 ms look at six strings whose partials interfere
+ * differently every time: the same correctly held G scored a margin of 0.15,
+ * 0.03, 0.15 and 0.05 on four successive strums. A pattern asks for the same
+ * chord several times running, so the scores of the last few such strums are
+ * averaged before deciding. On the hard set that ticks about three more
+ * correctly played chords in a hundred and removes the last false "wrong
+ * chord" (scripts/chord-match-eval.ts). The pool empties whenever the wanted
+ * chord changes, so a change is always judged on its own strums.
+ */
+export class ChordPool {
+  private want: string | null = null;
+  private recent: Onset["chordRanking"][] = [];
+
+  reset() {
+    this.want = null;
+    this.recent = [];
+  }
+
+  add(want: string, ranking: Onset["chordRanking"]): { guess: string | null; confidence: number } {
+    if (want !== this.want) {
+      this.want = want;
+      this.recent = [];
+    }
+    this.recent.unshift(ranking);
+    if (this.recent.length > POOL_WEIGHTS.length) this.recent.pop();
+
+    const total = POOL_WEIGHTS.slice(0, this.recent.length).reduce((a, b) => a + b, 0);
+    const sums = new Map<string, number>();
+    this.recent.forEach((r, i) => {
+      const w = POOL_WEIGHTS[i] / total;
+      for (const { id, score } of r) sums.set(id, (sums.get(id) ?? 0) + w * score);
+    });
+    const pooled = [...sums].map(([id, score]) => ({ id, score })).sort((a, b) => b.score - a.score);
+    const { best, confidence } = decideChord(pooled);
+    return { guess: best?.id ?? null, confidence };
+  }
 }
 
 export class Scorer {
@@ -147,6 +217,7 @@ export class Scorer {
   private errors: number[] = [];
   private verdicts: SlotVerdict[] = [];
   private stats: SessionStats = emptyStats();
+  private chordPool = new ChordPool();
 
   /** Recent onset levels, used to estimate what the bleed floor sounds like. */
   private levels: number[] = [];
@@ -210,6 +281,7 @@ export class Scorer {
   }
 
   reset() {
+    this.chordPool.reset();
     this.expectations = [];
     this.levels = [];
     this.errors = [];
@@ -297,16 +369,21 @@ export class Scorer {
 
     // A muted chuck has no pitch worth matching, and direction on a chuck is
     // not meaningful either — so those checks are skipped rather than failed.
-    // The gate sits where the synthetic sweeps put it: at 0.55 no clean-strum
-    // misidentification got through while ~80% of correct guesses did
-    // (scripts/chord-match-eval.ts). Below it, silence beats accusation.
     // A heard chord whose notes all belong to the wanted one (D5 for D, G5
     // for G) is the wanted chord with a weak or muted third, not a wrong
     // chord — that is what a real strum with a soft third reads as.
+    // Judged on the pooled evidence of this strum and the last couple that
+    // wanted the same chord — see ChordPool.
+    const heard = best.wantStroke === "mute"
+      ? { guess: onset.chordGuess, confidence: 0 }
+      : this.chordPool.add(best.wantChord, onset.chordRanking);
+    const agrees = heard.guess === best.wantChord || heardWithin(heard.guess, best.wantChord);
     const chordOk =
-      best.wantStroke === "mute" || onset.chordConfidence < 0.55
+      best.wantStroke === "mute"
         ? null
-        : onset.chordGuess === best.wantChord || heardWithin(onset.chordGuess, best.wantChord);
+        : agrees
+          ? (heard.confidence >= CHORD_CONFIRM_CONFIDENCE ? true : null)
+          : (heard.confidence >= CHORD_ACCUSE_CONFIDENCE && onset.tuningSettled ? false : null);
     const strokeOk =
       best.wantStroke === "mute" || onset.strokeConfidence < 0.4
         ? null
@@ -329,7 +406,7 @@ export class Scorer {
 
     this.emit({
       slot: best.slot, cycle: best.cycle, grade, errorMs,
-      strokeOk, chordOk, heardChord: onset.chordGuess,
+      strokeOk, chordOk, heardChord: heard.guess,
     });
   }
 
