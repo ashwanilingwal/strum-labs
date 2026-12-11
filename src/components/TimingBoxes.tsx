@@ -21,6 +21,17 @@ export function bucketOf(v: SlotVerdict | null): TimingBucket | null {
   return v.errorMs < 0 ? "early" : "late";
 }
 
+/**
+ * Which box LIGHTS for the strum just played. Narrower than `bucketOf`: a
+ * strum inside the nearly band is counted early or late with the rest, but a
+ * single strum 60 ms out is not sure enough to be announced as either, so no
+ * box lights for it. See verdictVisualFor in lib/feedback/presentation.
+ */
+export function litBucketOf(v: SlotVerdict | null): TimingBucket | null {
+  if (!v || v.grade === "close") return null;
+  return bucketOf(v);
+}
+
 const BOXES: { key: TimingBucket; emoji: string; label: string; color: string; tint: string }[] = [
   { key: "early", emoji: "🐇", label: "Early", color: "var(--close)", tint: "rgba(255, 212, 90, 0.18)" },
   { key: "onTime", emoji: "🎯", label: "On time", color: "var(--tight)", tint: "rgba(111, 227, 143, 0.2)" },

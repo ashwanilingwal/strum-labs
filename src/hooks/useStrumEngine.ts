@@ -21,7 +21,7 @@ import {
 import { MicError, openMic, type MicCapture } from "@/lib/listen/mic";
 import {
   emptyStats, estimateOffsetMs, Scorer,
-  type Grade, type SessionStats, type SlotVerdict,
+  type BarVerdict, type Grade, type SessionStats, type SlotVerdict,
 } from "@/lib/listen/scoring";
 
 /** One matched strum, kept for the timing scatter. */
@@ -97,6 +97,14 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
   const [lastVerdict, setLastVerdict] = useState<SlotVerdict | null>(null);
   const [verdictSeq, setVerdictSeq] = useState(0);
   const [recent, setRecent] = useState<RecentHit[]>([]);
+  // The newest verdict for each bar of the pattern. Not wiped when the loop
+  // comes round: a bar's verdict arrives just after the bar ends, so the last
+  // bar's would be wiped the moment it landed. Each one stands until the same
+  // bar is played again.
+  const [barVerdicts, setBarVerdicts] = useState<Record<number, BarVerdict>>({});
+  const [lastBar, setLastBar] = useState<BarVerdict | null>(null);
+  /** True when the sound delay could not be measured: steadiness only. */
+  const [timingRelative, setTimingRelative] = useState(false);
   const [stats, setStats] = useState<SessionStats>(emptyStats());
   /** Snapshot taken on stop, so the summary survives the reset. */
   const [summary, setSummary] = useState<SessionStats | null>(null);
@@ -132,6 +140,8 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
   const captureRef = useRef<MicCapture | null>(null);
   /** Slot changes queued against audio time, drained by the rAF loop. */
   const uiQueue = useRef<{ slot: number; cycle: number; time: number }[]>([]);
+  /** The loop on screen, for callbacks that must not be rebuilt per render. */
+  const cycleRef = useRef(0);
 
   // ---- transport ---------------------------------------------------------
 
@@ -208,9 +218,24 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
     };
   }, [audio.tone, engine, fetchSamples]);
 
+  /**
+   * Give the scorer its latency figure and say where it came from. A manual
+   * setting wins; the calibration's own measurement beats the device's guess;
+   * and when only the guess is left (headphones — the clicks never reach the
+   * mic) the scorer learns the delay from the playing and judges steadiness.
+   */
+  const applyOffset = useCallback((scorer: Scorer, loopbackMs: number | null | undefined) => {
+    const manual = listenRef.current.offsetMs;
+    if (manual) scorer.setOffset(manual, "manual");
+    else if (loopbackMs) scorer.setOffset(loopbackMs, "measured");
+    else scorer.setOffset(estimateOffsetMs(engine.context), "guessed");
+    setTimingRelative(scorer.relative);
+  }, [engine]);
+
+  const roomRef = useRef<RoomProfile | null>(null);
   useEffect(() => {
-    if (scorerRef.current) scorerRef.current.offsetMs = listen.offsetMs;
-  }, [listen.offsetMs]);
+    if (scorerRef.current) applyOffset(scorerRef.current, roomRef.current?.loopbackMs);
+  }, [listen.offsetMs, applyOffset]);
 
   // The app's own guitar reaching the microphone is the single biggest source
   // of phantom strums. "mute" is the only fully reliable answer, so it is the
@@ -259,6 +284,9 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
     setVerdicts({});
     setLastVerdict(null);
     setRecent([]);
+    setBarVerdicts({});
+    setLastBar(null);
+    cycleRef.current = 0;
     setSummary(null);
     statsRef.current = emptyStats();
     setStats(emptyStats());
@@ -317,6 +345,7 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
       if (next >= 0) {
         setActiveSlot(next);
         setCycle(nextCycle);
+        cycleRef.current = nextCycle;
         // A fresh loop wipes last cycle's marks so the lane reads as "now".
         if (next === 0) setVerdicts({});
       }
@@ -334,9 +363,15 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
   // ---- microphone --------------------------------------------------------
 
   const handleVerdict = useCallback((v: SlotVerdict, s: SessionStats) => {
-    if (v.slot >= 0) setVerdicts((prev) => ({ ...prev, [v.slot]: v }));
     statsRef.current = s;
     setStats(s);
+    if (v.revised) {
+      // A correction to a mark already shown, not a new strum: fix it in
+      // place if that loop is still on screen, and flash nothing.
+      if (v.cycle === cycleRef.current) setVerdicts((prev) => ({ ...prev, [v.slot]: v }));
+      return;
+    }
+    if (v.slot >= 0) setVerdicts((prev) => ({ ...prev, [v.slot]: v }));
     setLastVerdict(v);
     // A monotonic counter drives the flash, not the verdict object: two
     // identical verdicts in a row must still re-trigger the animation.
@@ -346,6 +381,13 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
     }
   }, []);
 
+  const handleBar = useCallback((b: BarVerdict, s: SessionStats) => {
+    statsRef.current = s;
+    setStats(s);
+    setBarVerdicts((prev) => ({ ...prev, [b.bar]: b }));
+    setLastBar(b);
+  }, []);
+
   const handleOnset = useCallback((o: Onset) => {
     const l = listenRef.current;
     // Refreshed at the moment of judging rather than on a timer: the scorer
@@ -353,7 +395,6 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
     // the transport's lookahead a fraction of a second ago.
     if (scorerRef.current) {
       scorerRef.current.clickTimes = engine.clickTimes;
-      scorerRef.current.drumTimes = engine.drumTimes;
     }
     setHeard({
       chord: l.checkChord ? o.chordGuess : null,
@@ -376,6 +417,10 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
     setVerdicts({});
     setLastVerdict(null);
     setRecent([]);
+    setBarVerdicts({});
+    setLastBar(null);
+    setTimingRelative(false);
+    roomRef.current = null;
   }, [engine]);
 
   /**
@@ -416,6 +461,7 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
         patternRef.current.bpm,
         listenRef.current.offsetMs || estimateOffsetMs(ctx),
         handleVerdict,
+        handleBar,
       );
       scorer.duckMode = listenRef.current.duckMode;
       scorer.guitarAudible = audioRef.current.guitar && listenRef.current.duckMode !== "mute";
@@ -430,8 +476,8 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
       if (detectorRef.current !== detector) return false; // torn down mid-calibration
       const profile = detector.endCalibration(probes);
       setRoom(profile);
-      // Manual setting wins; the measurement beats the device's own guess.
-      scorer.offsetMs = listenRef.current.offsetMs || profile.loopbackMs || estimateOffsetMs(ctx);
+      roomRef.current = profile;
+      applyOffset(scorer, profile.loopbackMs);
       detector.reset();
       setMicStatus("listening");
       return true;
@@ -441,7 +487,7 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
       setMicMessage(err instanceof MicError ? err.message : "The microphone couldn't be started.");
       return false;
     }
-  }, [engine, fetchSamples, handleOnset, handleVerdict, stopListening, runProbes]);
+  }, [engine, fetchSamples, handleOnset, handleVerdict, handleBar, stopListening, runProbes, applyOffset]);
 
   const recalibrate = useCallback(async () => {
     const detector = detectorRef.current;
@@ -452,20 +498,20 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
     if (detectorRef.current !== detector) return;
     const profile = detector.endCalibration(probes);
     setRoom(profile);
-    if (scorerRef.current) {
-      scorerRef.current.offsetMs =
-        listenRef.current.offsetMs || profile.loopbackMs || estimateOffsetMs(engine.context);
-    }
+    roomRef.current = profile;
+    if (scorerRef.current) applyOffset(scorerRef.current, profile.loopbackMs);
     detector.reset();
     setMicStatus("listening");
-  }, [engine, runProbes]);
+  }, [runProbes, applyOffset]);
 
   /** Zero out a consistent early/late bias measured from the player's own hits. */
   const absorbBias = useCallback((): number | null => {
     const s = scorerRef.current;
     if (!s || stats.hits < 8) return null;
-    const corrected = Math.round(s.offsetMs + stats.meanErrorMs);
-    s.offsetMs = corrected;
+    // On top of everything the scorer is already subtracting, learned or given.
+    const corrected = Math.round(s.effectiveOffsetMs + stats.meanErrorMs);
+    s.setOffset(corrected, "manual");
+    setTimingRelative(false);
     return corrected;
   }, [stats.hits, stats.meanErrorMs]);
 
@@ -479,6 +525,7 @@ export function useStrumEngine(pattern: Pattern, audio: AudioSettings, listen: L
     micStatus, micMessage, room, level, listening, sampleState,
     startListening, stopListening, recalibrate, absorbBias,
     verdicts, lastVerdict, verdictSeq, recent, stats, heard,
+    barVerdicts, lastBar, timingRelative,
     summary, dismissSummary: () => setSummary(null),
     beats: beatSlots(pattern),
   };

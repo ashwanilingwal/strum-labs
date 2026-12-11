@@ -44,7 +44,7 @@ export function ChordSheet({
           <div className="w-20 shrink-0">{preview ? <ChordChart chord={preview} /> : null}</div>
           <div className="min-w-0 flex-1">
             <p className="caps text-fg-dim">{barLabel}</p>
-            <p className="font-display text-2xl leading-none text-chrome-700">{preview?.symbol}</p>
+            <p className="font-display text-2xl leading-tight text-chrome-700">{preview?.symbol}</p>
             <p className="mt-1 text-xs text-fg-muted">{preview?.name}</p>
           </div>
           <button type="button" onClick={onClose} className="btn btn-icon shrink-0" aria-label="Close">

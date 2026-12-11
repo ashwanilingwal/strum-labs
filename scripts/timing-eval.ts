@@ -15,7 +15,10 @@
  */
 
 import { OnsetDetector, type Onset } from "../src/lib/listen/detector";
-import { Scorer, TIGHT_MS, CLOSE_MS, type SlotVerdict } from "../src/lib/listen/scoring";
+import {
+  Scorer, TIGHT_MS, CLOSE_MS,
+  type BarKind, type BarVerdict, type OffsetSource, type SessionStats, type SlotVerdict,
+} from "../src/lib/listen/scoring";
 import { chordMidiNotes, chordById } from "../src/lib/music/chords";
 import { normalise, slotSeconds, isAudible, type Pattern } from "../src/lib/music/pattern";
 import { midiToFreq } from "../src/lib/music/theory";
@@ -138,8 +141,10 @@ function runSession(
     fingerstyle?: boolean;
     /** Seconds between successive strings of each strum. */
     staggerS?: number;
+    /** Where the scorer is told its latency figure came from. */
+    offsetSource?: OffsetSource;
   } = {},
-): { verdicts: SlotVerdict[]; onsets: Onset[]; roomQuality: string | null } {
+): { verdicts: SlotVerdict[]; onsets: Onset[]; roomQuality: string | null; bars: BarVerdict[]; stats: SessionStats } {
   const noiseAmp = opts.noiseAmp ?? 0.0005;
   const slotS = slotSeconds(pattern, pattern.bpm);
   const total = Math.ceil((t0 + loops * pattern.strokes.length * slotS + 1.2) * SR);
@@ -177,7 +182,9 @@ function runSession(
   // and a rake may be merged for up to 60% of the shortest real-strum gap.
   detector.maxStrumSpreadS = Math.min(0.11, Math.max(0.07, slotS * 0.5));
   detector.minStrumGapS = minStrumGapOf(pattern);
-  const scorer = new Scorer(pattern, pattern.bpm, opts.offsetMs ?? 0, (v) => verdicts.push(v));
+  const bars: BarVerdict[] = [];
+  const scorer = new Scorer(pattern, pattern.bpm, opts.offsetMs ?? 0, (v) => verdicts.push(v), (b) => bars.push(b));
+  if (opts.offsetSource) scorer.setOffset(opts.offsetMs ?? 0, opts.offsetSource);
 
   // The app always measures the room before listening; scenarios that care
   // about the noise floor do the same.
@@ -219,7 +226,7 @@ function runSession(
     }
   }
   scorer.sweep(total / SR + 1);
-  return { verdicts, onsets, roomQuality };
+  return { verdicts, onsets, roomQuality, bars, stats: scorer.summary };
 }
 
 /** Hits / missed / extras from a verdict list. */
@@ -741,23 +748,29 @@ function scenarioClickBleed(withStrums: boolean, withKit = false) {
   const rand = makeRand(11);
   const beatEvery = 8 / pattern.beatsPerBar;
   const clickTimes: number[] = [];
-  const drumTimes: number[] = [];
+  const own: { at: number; kind: string }[] = [];
   for (let c = 0; c < loops; c++) {
     for (let i = 0; i < 8; i++) {
       const at = t0 + (c * 8 + i) * slotS;
       if (i % beatEvery === 0) {
         clickTimes.push(at);
         renderClick(audio, at, i === 0, 0.18);
+        own.push({ at, kind: i === 0 ? "click-accent" : "click" });
       }
       if (withKit) {
         // performSlot's groove: kick on beats 1 and 3, snare on 2 and 4,
         // a hat on every eighth.
-        if (i % beatEvery === 0) renderDrum(audio, at, (i / beatEvery) % 2 === 0 ? "kick" : "snare", rand);
+        if (i % beatEvery === 0) {
+          const kind = (i / beatEvery) % 2 === 0 ? "kick" : "snare";
+          renderDrum(audio, at, kind, rand);
+          own.push({ at, kind });
+        }
         renderDrum(audio, at, "hat", rand);
-        drumTimes.push(at);
+        own.push({ at, kind: "hat" });
       }
     }
   }
+  let scale = 1;
   let expectedStrums = 0;
   if (withStrums) {
     const midis = chordMidiNotes(chordById("G")!);
@@ -769,7 +782,8 @@ function scenarioClickBleed(withStrums: boolean, withKit = false) {
     }
     let peak = 0;
     for (const v of audio) peak = Math.max(peak, Math.abs(v));
-    for (let i = 0; i < total; i++) audio[i] *= 0.5 / peak;
+    scale = 0.5 / peak;
+    for (let i = 0; i < total; i++) audio[i] *= scale;
   }
   for (let i = 0; i < total; i++) audio[i] += (rand() * 2 - 1) * 0.002;
 
@@ -784,7 +798,26 @@ function scenarioClickBleed(withStrums: boolean, withKit = false) {
   const scorer = new Scorer(pattern, pattern.bpm, 0, (v) => verdicts.push(v));
   // What useStrumEngine does: hand the scorer the clicks the app played.
   scorer.clickTimes = clickTimes;
-  scorer.drumTimes = drumTimes;
+  if (withKit) {
+    // With the kit on, the detector is taught the app's sounds as they arrive
+    // at the microphone (four hearings each — a snare is noise) and told when
+    // each is coming; the scorer then has nothing to second-guess. The
+    // click-only scenarios keep the scorer's click test, which is the fallback
+    // when nothing has been learned.
+    const learnRand = makeRand(99);
+    const LEAD = 2048;
+    for (const kind of ["click", "click-accent", "kick", "snare", "hat"]) {
+      for (let k = 0; k < 4; k++) {
+        const buf = new Float32Array(LEAD + Math.ceil(SR * 0.3));
+        if (kind.startsWith("click")) renderClick(buf, LEAD / SR, kind === "click-accent", 0.18);
+        else renderDrum(buf, LEAD / SR, kind as "kick" | "snare" | "hat", learnRand);
+        for (let i = 0; i < buf.length; i++) buf[i] *= scale;
+        detector.learnOwnSound(kind, buf, LEAD);
+      }
+    }
+    for (const s of own) detector.expectOwnSound(s.at, s.kind);
+    scorer.ownSoundsHandled = detector.masksOwnSounds;
+  }
 
   const schedule: { slot: number; cycle: number; time: number }[] = [];
   for (let c = 0; c < loops; c++) {
@@ -868,7 +901,78 @@ function scenarioFingerstyle() {
   );
 }
 
+// ---------------------------------------------------------------------------
+// The bar verdict: whole bars played with a KNOWN fault, and the one line the
+// app should say about each.
+// ---------------------------------------------------------------------------
+
+function scenarioBars() {
+  const pattern = normalise({
+    id: "b", name: "b", bars: 2, slotsPerBar: 8, beatsPerBar: 4,
+    strokes: ["D", "U", "D", "U", "D", "U", "D", "U", "D", "U", "D", "U", "D", "U", "D", "U"],
+    accents: [], chords: ["G", "C"], bpm: 80,
+  });
+  const slotS = slotSeconds(pattern, pattern.bpm);
+  const t0 = 1.0;
+  const LOOPS = 2;
+  /** errorS(index within the bar) → seconds off the slot, or null to leave the strum out. */
+  const play = (errorS: (i: number) => number | null, latencyS = 0, chords = ["G", "C"]): Strum[] => {
+    const strums: Strum[] = [];
+    for (let c = 0; c < LOOPS; c++) {
+      for (let slot = 0; slot < 16; slot++) {
+        const e = errorS(slot % 8);
+        if (e === null) continue;
+        strums.push({
+          timeS: t0 + (c * 16 + slot) * slotS + e + latencyS,
+          chordId: chords[Math.floor(slot / 8)], slot, errorMs: e * 1000,
+          stroke: slot % 2 === 0 ? "down" : "up",
+        });
+      }
+    }
+    return strums;
+  };
+  const cases: {
+    name: string; want: BarKind; strums: Strum[];
+    source?: OffsetSource; chordWant?: boolean;
+  }[] = [
+    { name: "every strum on the beat", want: "locked", strums: play(() => 0), chordWant: true },
+    { name: "whole bar 70 ms late", want: "behind", strums: play(() => 0.07) },
+    { name: "whole bar 70 ms early", want: "ahead", strums: play(() => -0.07) },
+    { name: "speeding up (+50 → −50 ms through the bar)", want: "speeding-up", strums: play((i) => 0.05 - (0.1 * i) / 7) },
+    { name: "slowing down (−50 → +50 ms)", want: "slowing-down", strums: play((i) => -0.05 + (0.1 * i) / 7) },
+    { name: "downs 70 ms early, ups 70 ms late", want: "uneven", strums: play((i) => (i % 2 ? 0.07 : -0.07)) },
+    { name: "every up-strum left out", want: "dropped-ups", strums: play((i) => (i % 2 ? null : 0)) },
+    { name: "second half of each bar left out", want: "missed-strums", strums: play((i) => (i < 4 ? 0 : null)) },
+    { name: "nothing played", want: "quiet", strums: [] },
+    { name: "wrong chord all bar (C and G swapped), on the beat", want: "locked", strums: play(() => 0, 0, ["C", "G"]), chordWant: false },
+    { name: "HEADPHONES: sound 150 ms late, delay only guessed — on the beat", want: "locked", strums: play(() => 0, 0.15), source: "guessed" },
+    { name: "HEADPHONES: 150 ms late and speeding up", want: "speeding-up", strums: play((i) => 0.05 - (0.1 * i) / 7, 0.15), source: "guessed" },
+    { name: "same 150 ms, but the app believes its guess", want: "locked", strums: play(() => 0, 0.15), source: "measured" },
+  ];
+  console.log(`\n== bar verdicts: D U eighths at 80 bpm, ${LOOPS * 2} bars each ==`);
+  let right = 0;
+  let total = 0;
+  for (const c of cases) {
+    const { bars, stats } = runSession(pattern, LOOPS, c.strums, t0, { offsetSource: c.source });
+    const kinds = bars.map((b) => b.kind);
+    const ok = kinds.length === LOOPS * 2 && kinds.every((k) => k === c.want);
+    // The last case is the control: with the guess trusted, a 150 ms delay must NOT read as locked.
+    const control = c.source === "measured";
+    total += 1;
+    if (control ? !ok : ok) right += 1;
+    const chord = c.chordWant === undefined
+      ? ""
+      : `; chord ${bars.map((b) => (b.chordOk === null ? "?" : b.chordOk ? "✓" : "≠")).join("")} (want ${c.chordWant ? "✓" : "≠"})`;
+    console.log(
+      `  ${(control ? (ok ? "FAIL" : "ok  ") : ok ? "PASS" : "FAIL")}  ${c.name.padEnd(62)} → ${kinds.join(", ") || "(no bars)"}` +
+      `  [hits ${stats.hits}, missed ${stats.missed}, extras ${stats.extra}]${chord}`,
+    );
+  }
+  console.log(`bar verdicts right: ${right}/${total}`);
+}
+
 scenarioTiming();
+scenarioBars();
 scenarioFast();
 scenarioRingover();
 scenarioStrokes();

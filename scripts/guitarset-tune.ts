@@ -276,8 +276,12 @@ const LIBRARY: number[][] = CHORDS.flatMap((c) => chordVoicings(c).map((frets) =
 const keyOf = (midis: readonly number[]) => midis.join(",");
 
 interface Outcome { top1: boolean; confidence: number; winner: "truth" | "library" | "near" }
+type Ranking = { id: string; score: number }[];
 
-function judge(s: Strum, rule: Rule, libraryTemplates: { key: string; t: Float32Array }[]): Outcome {
+/** Rivals carry their own notes in the id ("library:40,47,…") so rankings of the same fingering can be pooled. */
+const winnerOf = (id: string | undefined) => (id ?? "truth").split(":")[0] as Outcome["winner"];
+
+function rank(s: Strum, rule: Rule, libraryTemplates: { key: string; t: Float32Array }[]): Ranking {
   const p = profile(s, rule);
   const truthKey = keyOf(s.truth);
   const ranking = [{ id: "truth", score: score(p, template(s.truth, rule), rule.penalty) }];
@@ -285,7 +289,7 @@ function judge(s: Strum, rule: Rule, libraryTemplates: { key: string; t: Float32
   for (const lib of libraryTemplates) {
     if (seen.has(lib.key)) continue;
     seen.add(lib.key);
-    ranking.push({ id: "library", score: score(p, lib.t, rule.penalty) });
+    ranking.push({ id: `library:${lib.key}`, score: score(p, lib.t, rule.penalty) });
   }
   s.truth.forEach((_, i) => {
     for (const d of [-1, 1]) {
@@ -295,12 +299,29 @@ function judge(s: Strum, rule: Rule, libraryTemplates: { key: string; t: Float32
       const k = keyOf(sorted);
       if (seen.has(k)) continue;
       seen.add(k);
-      ranking.push({ id: "near", score: score(p, template(sorted, rule), rule.penalty) });
+      ranking.push({ id: `near:${k}`, score: score(p, template(sorted, rule), rule.penalty) });
     }
   });
-  ranking.sort((a, b) => b.score - a.score);
+  return ranking.sort((a, b) => b.score - a.score);
+}
+
+function decide(ranking: Ranking): Outcome {
   const { best, confidence } = decideChord(ranking);
-  return { top1: best?.id === "truth", confidence, winner: (best?.id ?? "truth") as Outcome["winner"] };
+  return { top1: best?.id === "truth", confidence, winner: winnerOf(best?.id) };
+}
+
+function judge(s: Strum, rule: Rule, libraryTemplates: { key: string; t: Float32Array }[]): Outcome {
+  return decide(rank(s, rule, libraryTemplates));
+}
+
+/** Rankings of the same fingering, averaged with the given weights (first = newest). */
+function pool(rankings: Ranking[], weights: number[]): Ranking {
+  const total = weights.slice(0, rankings.length).reduce((a, b) => a + b, 0);
+  const sums = new Map<string, number>();
+  rankings.forEach((r, i) => {
+    for (const { id, score: sc } of r) sums.set(id, (sums.get(id) ?? 0) + (weights[i] / total) * sc);
+  });
+  return [...sums].map(([id, sc]) => ({ id, score: sc })).sort((a, b) => b.score - a.score);
 }
 
 interface Result { n: number; top1: number; tick: number; cross: number; lostToNear: number; lostToLibrary: number }
@@ -428,5 +449,89 @@ if (mode === "learn") {
       });
     }
     writeFileSync(join(dir, "cache", `patterns-${name.replace(/\W+/g, "_")}.json`), JSON.stringify(patterns));
+  }
+}
+
+if (mode === "pool") {
+  // One strum at a time against several strums of the same fingering pooled.
+  // A "run" is consecutive detected strums in a take with identical true
+  // notes — the nearest thing here to a bar that asks for one chord.
+  const BAR_STRUMS = 8;
+  const lib = LIBRARY.map((m) => ({ key: keyOf(m), t: template(m, SHIPPED) }));
+  const tally = () => ({ n: 0, top1: 0, tick: 0, cross: 0 });
+  const add = (t: ReturnType<typeof tally>, o: Outcome) => {
+    t.n += 1;
+    if (o.top1) {
+      t.top1 += 1;
+      if (o.confidence >= CHORD_CONFIRM_CONFIDENCE) t.tick += 1;
+    } else if (o.confidence >= CHORD_ACCUSE_CONFIDENCE) t.cross += 1;
+  };
+  const show = (t: ReturnType<typeof tally>) =>
+    `first ${pct(t.top1, t.n).padStart(6)}  tick ${pct(t.tick, t.n).padStart(6)}  false cross ${pct(t.cross, t.n).padStart(5)}  (n=${t.n})`;
+
+  console.log(`\nPOOLING STRUMS OF THE SAME FINGERING (shipped rule; a bar is up to ${BAR_STRUMS} such strums)`);
+  for (const [name, group] of [["all", strums], ["tune", tune], ["held out", held]] as const) {
+    const single = tally();
+    const last3 = tally();
+    const barSoFar = tally();
+    const perBar = tally();
+    const perBarSingle = tally();
+    const perBarBoth = tally();
+    const repeats = { single: tally(), last3: tally(), barSoFar: tally() };
+    let run: Ranking[] = [];
+    let runKey = "";
+    const closeBar = () => {
+      if (run.length >= 2) {
+        const pooled = decide(pool(run, run.map(() => 1)));
+        add(perBar, pooled);
+        // The same bars judged by a majority of their per-strum verdicts — what the lane does today
+        // (each strum already pooled with the two before it, as the scorer does).
+        const votes = run.map((_, i) => decide(pool(run.slice(Math.max(0, i - 2), i + 1).reverse(), [0.5, 0.3, 0.2])));
+        const right = votes.filter((o) => o.top1 && o.confidence >= CHORD_CONFIRM_CONFIDENCE).length;
+        const wrong = votes.filter((o) => !o.top1 && o.confidence >= CHORD_ACCUSE_CONFIDENCE).length;
+        perBarSingle.n += 1;
+        if (wrong > right) perBarSingle.cross += 1;
+        else if (right > 0) perBarSingle.tick += 1;
+        // Both: the pooled scores decide WHICH chord; a tick needs either the pool's own confidence or
+        // one strum that was sure; a cross needs the pool's confidence.
+        perBarBoth.n += 1;
+        if (pooled.top1) {
+          if (pooled.confidence >= CHORD_CONFIRM_CONFIDENCE || right > 0) perBarBoth.tick += 1;
+        } else if (pooled.confidence >= CHORD_ACCUSE_CONFIDENCE) perBarBoth.cross += 1;
+      }
+      run = [];
+    };
+    for (const s of group) {
+      const key = `${s.file}|${keyOf(s.truth)}`;
+      if (key !== runKey || run.length >= BAR_STRUMS) closeBar();
+      runKey = key;
+      const r = rank(s, SHIPPED, lib);
+      run.push(r);
+      const newestFirst = [...run].reverse();
+      const outcomes = {
+        single: decide(r),
+        last3: decide(pool(newestFirst.slice(0, 3), [0.5, 0.3, 0.2])),
+        barSoFar: decide(pool(newestFirst, newestFirst.map(() => 1))),
+      };
+      add(single, outcomes.single);
+      add(last3, outcomes.last3);
+      add(barSoFar, outcomes.barSoFar);
+      if (run.length >= 2) {
+        add(repeats.single, outcomes.single);
+        add(repeats.last3, outcomes.last3);
+        add(repeats.barSoFar, outcomes.barSoFar);
+      }
+    }
+    closeBar();
+    console.log(`  ${name}`);
+    console.log(`    every strum      one strum alone        ${show(single)}`);
+    console.log(`                     last 3 (shipped)       ${show(last3)}`);
+    console.log(`                     whole bar so far       ${show(barSoFar)}`);
+    console.log(`    repeats only     one strum alone        ${show(repeats.single)}`);
+    console.log(`    (2nd strum on)   last 3 (shipped)       ${show(repeats.last3)}`);
+    console.log(`                     whole bar so far       ${show(repeats.barSoFar)}`);
+    console.log(`    one verdict      vote of strum verdicts tick ${pct(perBarSingle.tick, perBarSingle.n).padStart(6)}  false cross ${pct(perBarSingle.cross, perBarSingle.n).padStart(5)}  (n=${perBarSingle.n} bars)`);
+    console.log(`    per bar          scores pooled          ${show(perBar)}`);
+    console.log(`                     pooled + a sure strum  tick ${pct(perBarBoth.tick, perBarBoth.n).padStart(6)}  false cross ${pct(perBarBoth.cross, perBarBoth.n).padStart(5)}  (n=${perBarBoth.n} bars)`);
   }
 }

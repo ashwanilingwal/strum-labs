@@ -12,7 +12,7 @@ import {
 import { QUICK_ID, type AppState } from "@/lib/storage/settings";
 import { ChordChart } from "./chart/ChordChart";
 import { StrumLane } from "./StrumLane";
-import { bucketOf, ChordVerdict, TimingBoxes } from "./TimingBoxes";
+import { bucketOf, ChordVerdict, litBucketOf, TimingBoxes } from "./TimingBoxes";
 import { ChromeText } from "./ui/ChromeText";
 import { CountdownOverlay } from "./ui/CountdownOverlay";
 import { GearIcon } from "./ui/GearIcon";
@@ -187,7 +187,7 @@ export function GameMode({
   const showVerdicts = engine.micStatus === "listening";
   const bar = engine.activeSlot >= 0 ? barOfSlot(pattern, engine.activeSlot) : 0;
   const chord = chordById(pattern.chords[bar]);
-  const lastBucket = showVerdicts ? bucketOf(engine.lastVerdict) : null;
+  const lastBucket = showVerdicts ? litBucketOf(engine.lastVerdict) : null;
   const totalSlots = pattern.strokes.length;
   const progress = engine.playing
     ? Math.min(1, (engine.cycle * totalSlots + Math.max(0, engine.activeSlot)) / (level.loops * totalSlots))
@@ -253,10 +253,10 @@ export function GameMode({
                 ) : (
                   <p className="caps text-fg-dim">{engine.playing ? `bar ${bar + 1}` : "next up"}</p>
                 )}
-                <ChromeText className="mt-1 block text-[clamp(4rem,13vw,7rem)]">
+                <ChromeText tail className="mt-1 block text-[clamp(4rem,13vw,7rem)]">
                   {chord?.symbol ?? "—"}
                 </ChromeText>
-                <p className="caps-lg mt-1 text-fg">{chord?.name}</p>
+                <p className="caps-lg text-fg">{chord?.name}</p>
               </div>
               {chord ? (
                 <div className="block-light card-flat w-28 shrink-0 p-3 sm:w-36 sm:p-4">
@@ -270,6 +270,7 @@ export function GameMode({
                 pattern={pattern}
                 activeSlot={engine.activeSlot}
                 verdicts={engine.verdicts}
+                barVerdicts={engine.barVerdicts}
                 showVerdicts={showVerdicts}
               />
             </div>
@@ -286,6 +287,11 @@ export function GameMode({
             </div>
 
             {engine.micMessage ? <p className="text-center text-xs text-loose">{engine.micMessage}</p> : null}
+            {engine.timingRelative && showVerdicts ? (
+              <p className="max-w-md text-center text-xs text-fg-dim">
+                The sound delay couldn&apos;t be measured (headphones?), so timing is judged for steadiness, not early or late.
+              </p>
+            ) : null}
             {engine.room && (engine.room.quality === "noisy" || engine.room.quality === "silent") && showVerdicts ? (
               <p className="max-w-md text-center text-xs" style={{ color: engine.room.quality === "silent" ? "var(--loose)" : "var(--close)" }}>
                 {engine.room.message}

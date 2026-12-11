@@ -16,7 +16,7 @@ import { LiveFeedback } from "./LiveFeedback";
 import { ChordSheet } from "./ChordSheet";
 import { ExerciseMode } from "./ExerciseMode";
 import { GameMode } from "./GameMode";
-import { bucketOf, ChordVerdict, TimingBoxes } from "./TimingBoxes";
+import { ChordVerdict, litBucketOf, TimingBoxes } from "./TimingBoxes";
 import { ModeToggle } from "./ModeToggle";
 import { SessionSummary } from "./SessionSummary";
 import { SettingsPanel } from "./SettingsPanel";
@@ -252,6 +252,8 @@ export function StrumLab() {
     engine.micStatus === "calibrating" ? { tone: "muted", text: "Measuring the room — stay quiet for a moment." } : null,
     engine.room && (engine.room.quality === "noisy" || engine.room.quality === "silent") && engine.micStatus === "listening"
       ? { tone: engine.room.quality === "silent" ? "loose" : "close", text: engine.room.message } : null,
+    engine.timingRelative && engine.micStatus === "listening"
+      ? { tone: "muted", text: "The sound delay couldn't be measured (headphones?), so it is being learned from your playing: timing is judged for steadiness, not early or late." } : null,
     zeroed !== null ? { tone: "muted", text: `Latency offset set to ${zeroed} ms from your last few strums.` } : null,
   ].filter(Boolean) as { tone: string; text: string }[];
 
@@ -356,6 +358,7 @@ export function StrumLab() {
                 aria-label={`Change the chord for bar ${bar + 1}`}
               >
                 <ChromeText
+                  tail
                   className={`mt-1 block ${
                     showVerdicts
                       ? "text-[clamp(2.5rem,9vw,8rem)]"
@@ -365,7 +368,7 @@ export function StrumLab() {
                   {chord?.symbol ?? "\u2014"}
                 </ChromeText>
               </button>
-              <div className="mt-1.5 flex items-center justify-center gap-2">
+              <div className="flex items-center justify-center gap-2">
                 <p className="caps-lg text-fg">{chord?.name}</p>
                 {engine.countIn === 0 ? (
                   // The big chord is already a button, but nothing said so.
@@ -449,6 +452,7 @@ export function StrumLab() {
           pattern={pattern}
           activeSlot={engine.activeSlot}
           verdicts={engine.verdicts}
+          barVerdicts={engine.barVerdicts}
           showVerdicts={showVerdicts}
         />
         </div>
@@ -461,12 +465,14 @@ export function StrumLab() {
               early={engine.stats.early}
               onTime={engine.stats.tight}
               late={engine.stats.late}
-              last={bucketOf(engine.lastVerdict)}
+              last={litBucketOf(engine.lastVerdict)}
               seq={engine.verdictSeq}
             />
           </div>
           <LiveFeedback
             lastVerdict={engine.lastVerdict}
+            lastBar={engine.lastBar}
+            relative={engine.timingRelative}
             verdictSeq={engine.verdictSeq}
             recent={engine.recent}
             wantChord={lastWantChord}
@@ -560,6 +566,8 @@ export function StrumLab() {
       {engine.summary && state.mode !== "game" ? (
         <SessionSummary
           stats={engine.summary}
+          pattern={pattern}
+          relative={engine.timingRelative}
           checkChord={state.listen.checkChord}
           checkStroke={state.listen.checkStroke}
           onDismiss={engine.dismissSummary}

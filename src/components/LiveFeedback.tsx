@@ -1,18 +1,21 @@
 "use client";
 
-import type { SlotVerdict } from "@/lib/listen/scoring";
+import type { BarVerdict, SlotVerdict } from "@/lib/listen/scoring";
 import type { RecentHit } from "@/hooks/useStrumEngine";
 import {
-  gradeVisual, METER_BANDS, meterPosition, verdictHeadline, verdictVisualFor,
+  barVisual, gradeVisual, METER_BANDS, meterPosition, verdictHeadline, verdictVisualFor,
 } from "@/lib/feedback/presentation";
 
 /**
  * The live "did that land?" readout.
  *
- * Two things are shown at once because they answer different questions:
+ * Three things are shown at once because they answer different questions:
  *
- *  - The big glyph answers "was that one right?", and flashes on every strum so
- *    it reads from across the room while you are looking at your hands.
+ *  - The big glyph answers "did that one land?", and flashes on every strum so
+ *    it reads from across the room while you are looking at your hands. It
+ *    says heard, missed or clearly out — nothing finer; one strum cannot.
+ *  - The line under it answers "how did that bar go?", once per bar: on the
+ *    beat, ahead, behind, speeding up, uneven. This is the coaching.
  *  - The meter answers "am I drifting?", by keeping the last dozen strums on
  *    screen as a scatter. A single number cannot show that you are consistently
  *    rushing; a cluster sitting left of centre can.
@@ -23,9 +26,13 @@ import {
  */
 
 export function LiveFeedback({
-  lastVerdict, verdictSeq, recent, wantChord, meanErrorMs, hits,
+  lastVerdict, lastBar, relative = false, verdictSeq, recent, wantChord, meanErrorMs, hits,
 }: {
   lastVerdict: SlotVerdict | null;
+  /** The bar that most recently finished. */
+  lastBar: BarVerdict | null;
+  /** The sound delay was learned, not measured: the meter shows evenness only. */
+  relative?: boolean;
   verdictSeq: number;
   recent: RecentHit[];
   wantChord: string | null;
@@ -33,6 +40,7 @@ export function LiveFeedback({
   hits: number;
 }) {
   const visual = lastVerdict ? verdictVisualFor(lastVerdict) : null;
+  const bar = lastBar && lastBar.kind !== "quiet" ? barVisual(lastBar) : null;
   const hasNeedle =
     lastVerdict !== null && lastVerdict.grade !== "missed" && lastVerdict.grade !== "extra";
 
@@ -65,6 +73,21 @@ export function LiveFeedback({
             {lastVerdict ? verdictHeadline(lastVerdict, wantChord) : "Play something"}
           </span>
         </div>
+
+        {/* Holds two lines whether or not there is a bar to describe, so the
+            meter below never jumps when the first verdict arrives. */}
+        <p className="mt-1 min-h-[2.25rem] text-xs leading-snug text-fg-muted" aria-live="polite">
+          {bar ? (
+            <>
+              <span key={`${lastBar!.cycle}-${lastBar!.bar}`} className="font-bold" style={{ color: bar.color }}>
+                Bar {lastBar!.bar + 1}: {bar.label}.
+              </span>{" "}
+              {bar.coaching}
+            </>
+          ) : (
+            "The first full bar gets a verdict of its own."
+          )}
+        </p>
 
         <div className="mt-2">
           <div className="timing-meter">
@@ -122,9 +145,13 @@ export function LiveFeedback({
           </div>
 
           <div className="mt-1 flex justify-between font-lcd text-[9px] uppercase tracking-widest text-fg-dim">
-            <span>early</span>
-            <span>{hits >= 4 ? `avg ${meanErrorMs > 0 ? "+" : ""}${meanErrorMs.toFixed(0)} ms` : "on the beat"}</span>
-            <span>late</span>
+            <span>{relative ? "earlier" : "early"}</span>
+            <span>
+              {relative
+                ? "your own average"
+                : hits >= 4 ? `avg ${meanErrorMs > 0 ? "+" : ""}${meanErrorMs.toFixed(0)} ms` : "on the beat"}
+            </span>
+            <span>{relative ? "later" : "late"}</span>
           </div>
         </div>
       </div>

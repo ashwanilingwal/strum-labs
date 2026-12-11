@@ -3,8 +3,8 @@
 import {
   countLabels, handDirection, type Pattern, type Stroke,
 } from "@/lib/music/pattern";
-import type { SlotVerdict } from "@/lib/listen/scoring";
-import { signedMs, verdictVisualFor } from "@/lib/feedback/presentation";
+import type { BarVerdict, SlotVerdict } from "@/lib/listen/scoring";
+import { barVisual, signedMs, strumIsClearlyOut, verdictVisualFor } from "@/lib/feedback/presentation";
 
 /**
  * The pattern as a lane of slots, with the playhead and — when the mic is on —
@@ -17,6 +17,11 @@ import { signedMs, verdictVisualFor } from "@/lib/feedback/presentation";
  *
  * Verdict colours and glyphs come from lib/feedback/presentation so that this
  * component never has to know what "close" means in milliseconds.
+ *
+ * Two levels of verdict sit here. Each slot carries its own strum's mark —
+ * heard, missed, or clearly out, which is all one strum can prove. Each bar's
+ * header carries the bar's verdict once the bar is over: where the playing
+ * sat against the beat, and whether the chord was right.
  */
 
 const GLYPH: Record<Stroke, string> = { D: "↓", U: "↑", X: "✕", "-": "" };
@@ -25,11 +30,13 @@ const SLOT_CLASS: Record<Stroke, string> = {
 };
 
 export function StrumLane({
-  pattern, activeSlot, verdicts, showVerdicts,
+  pattern, activeSlot, verdicts, barVerdicts = {}, showVerdicts,
 }: {
   pattern: Pattern;
   activeSlot: number;
   verdicts: Record<number, SlotVerdict>;
+  /** The newest verdict for each bar, keyed by bar. */
+  barVerdicts?: Record<number, BarVerdict>;
   showVerdicts: boolean;
 }) {
   const labels = countLabels(pattern.slotsPerBar, pattern.beatsPerBar);
@@ -37,18 +44,13 @@ export function StrumLane({
   return (
     <div className="flex gap-2 overflow-x-auto pb-1">
       {Array.from({ length: pattern.bars }, (_, bar) => {
-        // The bar's chord verdict, aggregated across this cycle's strums:
-        // single strums often abstain (the matcher only speaks when sure),
-        // but a bar holds several strums of the same chord, and together
-        // they usually add up to an answer worth showing.
-        const barVerdicts = showVerdicts
-          ? Array.from({ length: pattern.slotsPerBar }, (_, i) => verdicts[bar * pattern.slotsPerBar + i])
-              .filter((v): v is SlotVerdict => v !== undefined)
-          : [];
-        const chordRight = barVerdicts.filter((v) => v.chordOk === true).length;
-        const chordWrong = barVerdicts.filter((v) => v.chordOk === false).length;
+        // The bar's own verdict, from the scorer: single strums often
+        // abstain on the chord (the matcher only speaks when sure), but a bar
+        // holds several strums of the same chord and they are judged together.
+        const barVerdict = showVerdicts ? barVerdicts[bar] : undefined;
         const barChord =
-          chordWrong > chordRight ? "wrong" : chordRight > 0 ? "right" : null;
+          barVerdict?.chordOk === false ? "wrong" : barVerdict?.chordOk === true ? "right" : null;
+        const barLook = barVerdict && barVerdict.kind !== "quiet" ? barVisual(barVerdict) : null;
         return (
         <div
           key={bar}
@@ -72,6 +74,19 @@ export function StrumLane({
                 title={barChord === "right" ? "Chord confirmed this loop" : "Hearing a different chord this loop"}
               >
                 {barChord === "right" ? "✓" : "≠"}
+              </span>
+            ) : null}
+            {barLook ? (
+              <span
+                key={`${barVerdict!.cycle}-${barVerdict!.kind}`}
+                // Runs on from the chord, not pushed to the far end: right-aligned,
+                // it sat against the NEXT bar's number and read as that bar's.
+                className="verdict-orb-flash min-w-0 truncate font-display text-[10px] font-bold uppercase tracking-[0.14em]"
+                style={{ color: barLook.color }}
+                title={barLook.coaching}
+              >
+                <span aria-hidden="true">{barLook.glyph} </span>
+                {barLook.short}
               </span>
             ) : null}
           </div>
@@ -132,7 +147,9 @@ export function StrumLane({
                       active ? "text-fg" : "text-fg-dim"
                     }`}
                   >
-                    {verdict && verdict.grade !== "missed" ? (
+                    {/* A number only where the strum's own mark claims a
+                        direction; a strum that merely landed keeps its count. */}
+                    {verdict && strumIsClearlyOut(verdict) ? (
                       <span style={{ color: visual!.color }}>{signedMs(verdict.errorMs)}</span>
                     ) : (
                       labels[i]

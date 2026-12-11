@@ -666,6 +666,148 @@ export function decideChord(ranking: readonly { id: string; score: number }[]): 
 
 export class OnsetDetector {
   private fft = new FFT(FFT_SIZE);
+
+  /**
+   * THE APP'S OWN SOUNDS, kept out of what the detector hears.
+   *
+   * The click and the drum kit come out of the speakers into the same
+   * microphone as the guitar, and they land exactly on the beat — where the
+   * strums are. Deciding AFTERWARDS whether an onset was a drum or a strum
+   * does not work. Measured on real strums with the kit mixed in at the
+   * guitar's own level, each take against itself in a quiet room
+   * (scripts/lab-own.ts, 2026-12-08):
+   *
+   *                                   real strums lost     drum hits counted
+   *                                   full / up-strums     kick / snare / hat alone
+   *   the scorer's old test             38% / 46%            —  (3 per 100 sounds)
+   *   nothing at all                     3% /  6%           14% / 8% / 9%
+   *   subtracting the learned spectrum   3% /  5%            6% / 7% / 7%
+   *   MASKING (this), ×4                 6% /  9%            1% / 2% / 5%
+   *   masking, ×10                       9% / 14%            2% / 1% / 3%
+   *
+   * The old test also ran when the kit was in HEADPHONES and nothing reached
+   * the microphone at all, and threw away the same 40% of strums for nothing.
+   *
+   * So instead: the app is the one playing these sounds. It knows which, and
+   * when, and — after hearing each a few times through this microphone
+   * (`learnOwnSound`) — what arrives. While one is sounding, every frequency
+   * bin it could account for is ignored: the bin holds its previous value, so
+   * it contributes no change. A lone drum hit then changes nothing the
+   * detector looks at; a strum on a drum hit is still heard through every bin
+   * the drum is not in (a hi-hat lives above 6.5 kHz, a kick below 150 Hz).
+   *
+   * Holding, not zeroing: zero a bin a chord is ringing in and the ring
+   * "comes back" when the drum has gone — an onset nobody played. And not
+   * subtracting: a snare or a hat is noise, never twice the same, so taking
+   * away its AVERAGE spectrum leaves half of it behind (the table's third row).
+   *
+   * Templates are POWER per bin per frame, the loudest of the hearings. The loudest of the three
+   * nearest template frames is used, because the sound never arrives on the
+   * same hop boundary twice. Nothing happens unless a sound has been learned
+   * and expected.
+   */
+  private ownTemplates = new Map<string, { first: number; frames: Float32Array[]; learned: number }>();
+  private ownSounds: { time: number; kind: string }[] = [];
+  private ownPower = new Float32Array(FFT_SIZE / 2);
+
+  /**
+   * Learn what one of the app's sounds looks like at the microphone.
+   * `capture` is microphone audio at the detector's sample rate with the
+   * sound starting at `startSample` (at least FFT_SIZE samples in). Learn each
+   * kind several times: the template keeps the loudest hearing per bin.
+   */
+  learnOwnSound(kind: string, capture: Float32Array, startSample: number) {
+    const fft = new FFT(FFT_SIZE);
+    const win = hannWindow(FFT_SIZE);
+    const buf = new Float32Array(FFT_SIZE);
+    const mag = new Float32Array(FFT_SIZE / 2);
+    const frames: Float32Array[] = [];
+    // Every window that overlaps the sound at all, from half a window before it.
+    const firstHop = Math.max(0, Math.ceil((startSample - FFT_SIZE) / HOP));
+    for (let h = firstHop; h * HOP + FFT_SIZE <= capture.length; h++) {
+      for (let i = 0; i < FFT_SIZE; i++) buf[i] = capture[h * HOP + i] * win[i];
+      fft.magnitudes(buf, mag);
+      frames.push(Float32Array.from(mag, (m) => m * m));
+    }
+    const first = (firstHop * HOP + FFT_SIZE / 2 - startSample) / this.sampleRate;
+    const old = this.ownTemplates.get(kind);
+    if (!old) {
+      this.ownTemplates.set(kind, { first, frames, learned: 1 });
+      return;
+    }
+    // The LOUDEST seen, not the average. A click or a kick is the same every
+    // time and its loudest is its average; a snare or a hat is noise, any one
+    // bin of which is often several times its average. Keeping the loudest
+    // widens the mask exactly where the sound is unpredictable: with the
+    // average, 3 of 16 drum hits in a silent room still came through as
+    // strums (scripts/timing-eval.ts, kit bleed with the player silent).
+    old.frames.forEach((f, j) => {
+      const fresh = frames[j];
+      if (!fresh) return;
+      for (let i = 0; i < f.length; i++) {
+        f[i] = this.ownKeepLoudest ? Math.max(f[i], fresh[i]) : (f[i] * old.learned + fresh[i]) / (old.learned + 1);
+      }
+    });
+    old.learned += 1;
+  }
+
+  /** Tell the detector one of its learned sounds will reach the microphone at `time`. */
+  expectOwnSound(time: number, kind: string) {
+    if (this.ownTemplates.has(kind)) this.ownSounds.push({ time, kind });
+  }
+
+  /** Hold every bin of this.mag one of the app's sounds could account for, for the frame centred at `centre`. */
+  private maskOwnSounds(centre: number): boolean {
+    const hopS = HOP / this.sampleRate;
+    const acc = this.ownPower;
+    let any = false;
+    const still: typeof this.ownSounds = [];
+    for (const s of this.ownSounds) {
+      const tpl = this.ownTemplates.get(s.kind)!;
+      const j = Math.round((centre - s.time - tpl.first) / hopS);
+      if (j > tpl.frames.length) continue; // finished — forget it
+      still.push(s);
+      if (j < -1) continue; // not arrived yet
+      if (!any) {
+        acc.fill(0);
+        any = true;
+      }
+      for (let d = -1; d <= 1; d++) {
+        const f = tpl.frames[j + d];
+        if (!f) continue;
+        // The loudest of the neighbouring frames, per bin, added once.
+        for (let i = 0; i < acc.length; i++) {
+          const prev = d === -1 ? 0 : this.ownScratch[i];
+          this.ownScratch[i] = d === -1 ? f[i] : Math.max(prev, f[i]);
+        }
+      }
+      for (let i = 0; i < acc.length; i++) acc[i] += this.ownScratch[i];
+      this.ownScratch.fill(0);
+    }
+    this.ownSounds = still;
+    if (!any) return false;
+    let held = false;
+    for (let i = 0; i < acc.length; i++) {
+      if (this.mag[i] * this.mag[i] <= this.ownMask * acc[i]) {
+        this.mag[i] = Math.expm1(this.prevMag[i]);
+        held = true;
+      }
+    }
+    return held;
+  }
+  /**
+   * A bin is the app's while it holds no more than this many times the
+   * learned sound's power. Higher keeps more drum hits out and loses more
+   * strums that land on them — see the table above.
+   */
+  public ownMask = 4;
+  /** Keep the loudest hearing of each sound per bin (true), or the average. See learnOwnSound. */
+  public ownKeepLoudest = true;
+  /** True once any of the app's sounds has been learned: the scorer need not second-guess onsets. */
+  get masksOwnSounds(): boolean {
+    return this.ownTemplates.size > 0;
+  }
+  private ownScratch = new Float32Array(FFT_SIZE / 2);
   private window = hannWindow(FFT_SIZE);
   private ring = new Float32Array(FFT_SIZE);
   private ringFill = 0;
@@ -862,7 +1004,7 @@ export class OnsetDetector {
     if (probeTimes.length) {
       message += loopbackMs !== null
         ? ` Latency measured at ${loopbackMs} ms and taken into account.`
-        : " The clicks didn't reach the mic (headphones?), so the device's latency estimate is in use.";
+        : " The clicks didn't reach the mic (headphones?), so the sound delay is being learned from your playing and timing is judged for steadiness, not early or late.";
     }
 
     this.room = { noiseDb, fluxFloor, quality, message, loopbackMs };
@@ -923,6 +1065,8 @@ export class OnsetDetector {
 
     for (let i = 0; i < FFT_SIZE; i++) this.scratch[i] = this.ring[i] * this.window[i];
     this.fft.magnitudes(this.scratch, this.mag);
+    const masked = this.ownSounds.length > 0 &&
+      this.maskOwnSounds(time + HOP / this.sampleRate - FFT_SIZE / 2 / this.sampleRate);
 
     if (!this.primed) {
       this.prevMag.set(this.cmag);
@@ -969,12 +1113,23 @@ export class OnsetDetector {
     this.frames.push(frame);
     this.frameCount += 1;
     if (this.frames.length > HISTORY + LAG + 8) this.frames.shift();
-    this.fluxHistory.push(flux);
-    if (this.fluxHistory.length > HISTORY) this.fluxHistory.shift();
-    this.hfFluxHistory.push(hfFlux);
-    if (this.hfFluxHistory.length > HISTORY) this.hfFluxHistory.shift();
-    this.lowFluxHistory.push(lowFlux);
-    if (this.lowFluxHistory.length > HISTORY) this.lowFluxHistory.shift();
+    // A masked frame has had flux taken OUT of it, and the thresholds are
+    // percentiles of recent flux. Let masked frames into that history and,
+    // with a hi-hat every eighth, the baseline sinks until the room's own
+    // hiss clears it: 4 phantom strums from 16 drum hits in a silent room
+    // (scripts/timing-eval.ts), all 40–270 ms AFTER the drum. So a masked
+    // frame is left out of the histories altogether. (Entering it as the
+    // history's median instead was tried and is worse than the disease: the
+    // threshold is a LOW percentile, every median pushed in dragged it up,
+    // and real strums heard fell from 89% to 54% — scripts/lab.ts.)
+    if (!masked) {
+      this.fluxHistory.push(flux);
+      if (this.fluxHistory.length > HISTORY) this.fluxHistory.shift();
+      this.hfFluxHistory.push(hfFlux);
+      if (this.hfFluxHistory.length > HISTORY) this.hfFluxHistory.shift();
+      this.lowFluxHistory.push(lowFlux);
+      if (this.lowFluxHistory.length > HISTORY) this.lowFluxHistory.shift();
+    }
 
     this.detect();
 

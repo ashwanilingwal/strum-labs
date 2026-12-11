@@ -38,7 +38,7 @@ export function ChordsTab() {
               <ChordChart chord={chord} />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="font-display text-2xl leading-none text-chrome-700">{chord.symbol}</div>
+              <div className="font-display text-2xl leading-tight text-chrome-700">{chord.symbol}</div>
               <div className="caps mt-1 text-fg-dim">{chord.name}</div>
               <p className="mt-2 text-xs leading-relaxed text-fg-muted">{chord.tip}</p>
               <button

@@ -1,4 +1,10 @@
 @import "tailwindcss";
+@import "tw-animate-css";
+
+/* shadcn components style their "dark" state with the dark: variant. Here the
+   ground is dark by default and a .block-light subtree is the exception, so
+   dark: means "not inside a light block" — not the visitor's system setting. */
+@custom-variant dark (&:not(:where(.block-light, .block-light *)));
 
 /* ==========================================================================
    StrumLab — a night sky. Deep blue ground, drifting clouds, a moon, stars;
@@ -82,6 +88,102 @@
   --font-num: var(--font-mono-num);
 }
 
+/* --- shadcn ----------------------------------------------------------------
+   shadcn/ui components (and anything added through its registries) ask for
+   colours by their own names: background, foreground, primary, muted, border.
+   Those names are pointed at StrumLab's tokens here, so a component added
+   with `npx shadcn add` arrives already in this skin and follows a re-skin
+   like everything else. Nothing below introduces a colour of its own.
+
+   Declared on the blocks as well as the root on purpose: a custom property
+   that refers to another is resolved where it is DECLARED and inherited as a
+   finished value, so declared on :root alone these would stay dark inside a
+   .block-light.
+
+   Two names are shared and StrumLab's meaning wins: --accent stays the brand
+   accent (shadcn uses it as a hover fill, which is fine in ice blue), and
+   --radius stays 18px. shadcn's own radius scale is deliberately NOT mapped:
+   it would change rounded-lg and rounded-xl on screens that already use them. */
+:root, .block-dark, .block-light {
+  --foreground: var(--fg);
+  --card: var(--surface);
+  --card-foreground: var(--fg);
+  --popover: var(--surface-lift);
+  --popover-foreground: var(--fg);
+  --primary: var(--accent);
+  --secondary: var(--surface-lift);
+  --secondary-foreground: var(--fg);
+  --muted: var(--surface);
+  --muted-foreground: var(--fg-muted);
+  --accent-foreground: var(--primary-foreground);
+  --destructive: var(--loose);
+  --border: var(--line);
+  --input: var(--line);
+  --ring: var(--accent);
+  --chart-1: var(--ice);
+  --chart-2: var(--tight);
+  --chart-3: var(--close);
+  --chart-4: var(--loose);
+  --chart-5: var(--acid);
+  --sidebar: var(--surface);
+  --sidebar-foreground: var(--fg);
+  --sidebar-primary: var(--accent);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: var(--surface-lift);
+  --sidebar-accent-foreground: var(--fg);
+  --sidebar-border: var(--line);
+  --sidebar-ring: var(--accent);
+}
+
+/* The two that have no single token: the ground itself, and the ink that
+   reads on top of the accent (dark on ice blue, white on deep blue). */
+:root, .block-dark { --background: var(--ink); --primary-foreground: var(--ink); }
+.block-light { --background: var(--chrome-100); --primary-foreground: #ffffff; }
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+/* shadcn expects every element to default to its border and ring colours. Set
+   on its own components only (each carries data-slot): applied to everything,
+   it would recolour StrumLab's own bare `border` elements, which take their
+   colour from the text. */
+@layer base {
+  [data-slot] {
+    border-color: var(--border);
+    outline-color: color-mix(in oklab, var(--ring) 50%, transparent);
+  }
+}
+
 html { color-scheme: dark; }
 
 body {
@@ -136,7 +238,18 @@ body {
    be two elements because a stroke drawn on the face itself eats into the
    glyphs; behind, it only ever adds. */
 
-.chrome-wrap { position: relative; display: inline-block; line-height: 0.9; }
+.chrome-wrap {
+  position: relative;
+  display: inline-block;
+  line-height: 0.9;
+  /* The box has to contain the ink. At this line height the box ends almost
+     on the baseline, and the outline behind (stroke, nudge down, hard shadow)
+     hangs 0.18em under it — which used to land on whatever came next. */
+  padding-bottom: 0.18em;
+}
+
+/* Letters with a tail (g j p q y, the slash in C/G) hang a further 0.2em. */
+.chrome-wrap.chrome-tail { padding-bottom: 0.38em; }
 
 .chrome-glow,
 .chrome-face {

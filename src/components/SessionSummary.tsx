@@ -1,7 +1,9 @@
 "use client";
 
-import type { SessionStats } from "@/lib/listen/scoring";
+import type { BarKind, SessionStats } from "@/lib/listen/scoring";
 import { TIGHT_MS } from "@/lib/listen/scoring";
+import { barKindLabel, weakSlot } from "@/lib/feedback/presentation";
+import type { Pattern } from "@/lib/music/pattern";
 import { ChromeText } from "./ui/ChromeText";
 
 /**
@@ -11,7 +13,16 @@ import { ChromeText } from "./ui/ChromeText";
  * who is consistently 40 ms late has good time and a latency setting to fix;
  * a player scattered either side of the beat has a timing problem. Reporting
  * only "60% on time" hides which of those you are.
+ *
+ * Under the numbers sit the two things only a whole session can show: how the
+ * bars went, by kind, and the one slot of the pattern that kept going wrong.
  */
+
+/** The order bars are listed in: the good news first, then what to fix. */
+const BAR_ORDER: BarKind[] = [
+  "locked", "ahead", "behind", "speeding-up", "slowing-down", "uneven",
+  "dropped-ups", "dropped-downs", "missed-strums", "quiet",
+];
 
 function verdictLine(stats: SessionStats): { title: string; note: string } {
   const attempted = stats.hits + stats.missed;
@@ -41,9 +52,13 @@ function verdictLine(stats: SessionStats): { title: string; note: string } {
 }
 
 export function SessionSummary({
-  stats, checkChord, checkStroke, onDismiss, onAgain,
+  stats, pattern, relative = false, checkChord, checkStroke, onDismiss, onAgain,
 }: {
   stats: SessionStats;
+  /** The pattern that was played, for naming its slots. */
+  pattern?: Pattern;
+  /** The sound delay was learned, not measured: a clean bar is "steady", not "on the beat". */
+  relative?: boolean;
   checkChord: boolean;
   checkStroke: boolean;
   onDismiss: () => void;
@@ -52,6 +67,10 @@ export function SessionSummary({
   const attempted = stats.hits + stats.missed;
   const pct = (n: number, d: number) => (d ? `${Math.round((n / d) * 100)}%` : "—");
   const { title, note } = verdictLine(stats);
+  const barTally = BAR_ORDER
+    .filter((kind) => stats.bars[kind])
+    .map((kind) => `${stats.bars[kind]} ${barKindLabel(kind, relative).toLowerCase()}`);
+  const weak = pattern ? weakSlot(stats, pattern) : null;
 
   const rows: { label: string; value: string; hint?: string }[] = [
     { label: "On time", value: pct(stats.tight, attempted), hint: `${stats.tight} of ${attempted}` },
@@ -98,6 +117,23 @@ export function SessionSummary({
             </div>
           ))}
         </dl>
+
+        {barTally.length || weak ? (
+          <div className="mt-5 space-y-1.5 border-t border-line pt-4 text-sm leading-relaxed text-fg-muted">
+            {barTally.length ? (
+              <p>
+                <span className="caps mr-2 text-fg-dim">Bars</span>
+                {barTally.join(" · ")}
+              </p>
+            ) : null}
+            {weak ? (
+              <p>
+                <span className="caps mr-2 text-fg-dim">Watch</span>
+                {weak}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="mt-6 flex flex-wrap gap-2">
           <button type="button" className="btn btn-lit" onClick={onAgain}>

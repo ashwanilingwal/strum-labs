@@ -238,12 +238,10 @@ export function Tuner() {
             // display face — it reads as a smudge, not as "no reading". Hold
             // the height so the layout does not jump, and let the caption
             // below say what to do.
-            <div
-              aria-hidden="true"
-              className="mt-1 select-none font-display leading-none opacity-0"
-              style={{ fontSize: "clamp(4rem,18vw,10rem)" }}
-            >
-              E
+            // The placeholder is the same component at the same size, so the
+            // two can never drift apart in height.
+            <div aria-hidden="true" className="select-none opacity-0">
+              <ChromeText className="mt-1 block text-[clamp(4rem,18vw,10rem)]">E</ChromeText>
             </div>
           )}
 
